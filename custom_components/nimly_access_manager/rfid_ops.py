@@ -1,0 +1,92 @@
+"""Guarded RFID bindings and one-shot clearRfidCode pilot for Huvudentre only.
+
+No RFID UID is stored, and publishing is NOT treated as a lock acknowledgement.
+"""
+from __future__ import annotations
+import json
+from time import time
+from uuid import uuid4
+from homeassistant.components import mqtt
+from .const import TARGET_LOCK
+
+MIN_VERIFY_SECONDS = 120
+MAX_RFID_SLOT = 999
+
+
+def credentials(options):
+    return list(options.get("rfid_credentials", []))
+
+
+def active_for_profile(options, profile_id):
+    return [r for r in credentials(options) if r.get("profile_id") == profile_id and r.get("state") != "revoked"]
+
+
+def link(options, profile_id, slot, label):
+    if type(slot) is not int or not 1 <= slot <= MAX_RFID_SLOT:
+        return None, "invalid_slot"
+    if any(r.get("slot") == slot and r.get("state") != "revoked" for r in credentials(options)):
+        return None, "slot_already_linked"
+    item = {"id": uuid4().hex, "profile_id": profile_id, "slot": slot, "label": label,
+            "state": "linked_unverified", "added_at": time()}
+    return {**options, "rfid_credentials": [*credentials(options), item]}, None
+
+
+def can_revoke(hass, entry, runtime, credential_id):
+    item = next((r for r in credentials(entry.options) if r["id"] == credential_id), None)
+    if item is None or item["state"] == "revoked":
+        return None, "not_found"
+    if entry.options.get("rfid_operation"):
+        return None, "rfid_unresolved"
+    if not runtime or runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold"):
+        return None, "pin_busy"
+    if entry.options.get("pin_inflight") or entry.options.get("profile_delete_intent") or entry.options.get("expiry_job"):
+        return None, "other_operation_active"
+    return item, None
+
+
+async def revoke(hass, entry, runtime, credential_id):
+    item, error = can_revoke(hass, entry, runtime, credential_id)
+    if error:
+        return error
+    lock = runtime.get(TARGET_LOCK, {})
+    if lock.get("metadata", {}).get("model_id") != "NimlyCodePRO" or not lock.get("metadata", {}).get("supported"):
+        return "unsupported_lock"
+    # Durable intent goes to HA config storage before the unacknowledged MQTT publication.
+    operation = {"credential_id": item["id"], "slot": item["slot"],
+                 "started_at": time(), "state": "dispatching"}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "rfid_operation": operation})
+    base = entry.data.get("base_topic", "zigbee2mqtt").strip("/")
+    topic = f"{base}/0xf4ce36b3c11171c4/11/set"
+    payload = json.dumps({"command": {"cluster": "closuresDoorLock", "command": "clearRfidCode",
+                                     "payload": {"userid": item["slot"]}}})
+    try:
+        await mqtt.async_publish(hass, topic, payload, qos=0, retain=False)
+    except Exception:
+        # Do not include exception messages (may contain broker credentials or sensitive payloads).
+        op = dict(entry.options.get("rfid_operation") or operation)
+        if op.get("credential_id") == item["id"]:
+            op["state"] = "uncertain"
+            hass.config_entries.async_update_entry(entry, options={**entry.options, "rfid_operation": op})
+        return "publish_uncertain"
+    op = dict(entry.options.get("rfid_operation") or operation)
+    if op.get("credential_id") == item["id"]:
+        op["state"] = "verify_required"
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "rfid_operation": op})
+    return None
+
+
+def resolve(options, success, now=None):
+    op = options.get("rfid_operation") or {}
+    if not op:
+        return None, "no_pending_operation"
+    if (now if now is not None else time()) - op.get("started_at", 0) < MIN_VERIFY_SECONDS:
+        return None, "wait_two_minutes"
+    creds = credentials(options)
+    found = any(r["id"] == op.get("credential_id") and r["slot"] == op.get("slot") for r in creds)
+    if not found:
+        return None, "credential_missing"
+    if success:
+        creds = [{**r, "state": "revoked", "verified_at": time()} if r["id"] == op["credential_id"] else r for r in creds]
+    updated = {**options, "rfid_credentials": creds}
+    updated.pop("rfid_operation", None)
+    return updated, None

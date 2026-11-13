@@ -1,0 +1,584 @@
+"""Admin-only websocket API for Nimly pilot profiles and controlled PIN operations."""
+from __future__ import annotations
+
+from uuid import uuid4
+from time import time
+
+import voluptuous as vol
+from homeassistant.components import websocket_api
+from homeassistant.core import HomeAssistant, callback
+
+from .const import DOMAIN, TARGET_LOCK, EXTERNAL_LOCKS
+from .pin_ops import get_runtime, submit, resolve_uncertain
+from .slot_allocator import allocate_slot, SLOT_RANGES
+from .profiles import managed_status
+from .pin_inventory import pin_inventory_state, put_empty_note
+from .schedules import validate_schedule, preview
+from .expiry import arm_check, is_locked
+from .diagnostics import record
+from .rfid_ops import credentials, active_for_profile, link as link_rfid, revoke as revoke_rfid, resolve as resolve_rfid
+
+
+def _entry(hass):
+    entries = hass.config_entries.async_entries(DOMAIN)
+    return entries[0] if entries else None
+
+
+def _profiles(entry):
+    return list(entry.options.get("profiles", []))
+
+
+def _external_access(entry, profile_id: str) -> list[str]:
+    """Return locally recorded external lock access; this never queries or controls a lock."""
+    raw = entry.options.get("external_access", {}).get(profile_id, [])
+    if not isinstance(raw, list):
+        return []
+    return [lock_id for lock_id in raw if lock_id in EXTERNAL_LOCKS]
+
+
+def _status(hass, entry):
+    runtime = get_runtime(hass, entry)
+    lock = runtime.get(TARGET_LOCK, {}) if runtime else {}
+    metadata = lock.get("metadata", {})
+    telemetry = lock.get("telemetry", {})
+    return {
+        "lock_name": TARGET_LOCK,
+        "locks": [
+            {
+                "id": "huvudentre",
+                "name": TARGET_LOCK,
+                "management": "managed",
+                "provider": "Zigbee2MQTT",
+                "controllable": True,
+                "model": metadata.get("model_id"),
+                "battery": telemetry.get("battery"),
+                "linkquality": telemetry.get("linkquality"),
+                "lock_state": telemetry.get("lock_state"),
+            },
+            *[dict(lock) for lock in EXTERNAL_LOCKS.values()],
+        ],
+        "model": metadata.get("model_id"),
+        "supported": bool(metadata.get("supported")),
+        "battery": telemetry.get("battery"),
+        "linkquality": telemetry.get("linkquality"),
+        "lock_state": telemetry.get("lock_state"),
+        "pin_status": runtime.get("pin_status", {"state":"unavailable"}) if runtime else {"state":"unavailable"},
+        "last_rfid_event": runtime.get("last_rfid_event") if runtime else None,
+        "rfid_operation": entry.options.get("rfid_operation"),
+        "pin_blocked": bool(runtime and (runtime.get("blocked_operation") or runtime.get("expiry_hold"))),
+        "expiry_job": entry.options.get("expiry_job"),
+        "profile_delete_intent": entry.options.get("profile_delete_intent"),
+        "expiry_diagnostics": entry.options.get("expiry_diagnostics", []),
+        "slot_ranges": {category: [min(slots), max(slots)] for category, slots in SLOT_RANGES.items()},
+        "profiles": [{**p, "external_access": _external_access(entry, p["id"]), "rfid_tags": [dict(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]], "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
+                      "schedule_preview": preview(entry.options.get("schedules", {}).get(p["id"])),
+                      "pin_status": managed_status(entry.options, p),
+                      "pin_inventory_state": pin_inventory_state(entry.options, p),
+                      "managed": entry.options.get("managed_slots", {}).get(str(p["slot"])) == p["id"],
+                      "expiry_eligibility": arm_check(entry.options, p["id"])[0]}
+                     for p in _profiles(entry)],
+    }
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "nimly_access_manager/status"})
+def ws_status(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Nimly integration not configured")
+        return
+    connection.send_result(msg["id"], _status(hass, entry))
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/profile_save",
+    vol.Optional("profile_id"): str,
+    vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
+    vol.Required("category"): vol.In(["family", "guest", "service"]),
+    vol.Optional("slot"): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
+    vol.Optional("person_entity_id", default=""): str,
+})
+def ws_profile_save(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    name = msg["name"].strip()
+    if not name:
+        connection.send_error(msg["id"], "invalid_name", "Name is empty")
+        return
+    person = msg.get("person_entity_id", "").strip()
+    if person and (not person.startswith("person.") or hass.states.get(person) is None):
+        connection.send_error(msg["id"], "invalid_person", "Unknown Home Assistant person")
+        return
+    profiles = _profiles(entry)
+    profile_id = msg.get("profile_id")
+    old = next((p for p in profiles if p["id"] == profile_id), None) if profile_id else None
+    if entry.options.get("rfid_operation"):
+        connection.send_error(msg["id"], "rfid_unresolved", "Verify RFID removal before editing profiles")
+        return
+    if old and is_locked(entry.options.get("expiry_job")) and entry.options["expiry_job"].get("profile_id") == old["id"]:
+        connection.send_error(msg["id"], "expiry_armed", "Finish expiration before editing this profile")
+        return
+    intent = entry.options.get("profile_delete_intent") or {}
+    if old and intent.get("profile_id") == old["id"]:
+        connection.send_error(msg["id"], "deletion_pending", "Profile deletion awaits verified PIN revocation")
+        return
+    if profile_id and old is None:
+        connection.send_error(msg["id"], "not_found", "Profile no longer exists")
+        return
+    runtime = get_runtime(hass, entry)
+    if runtime and (runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold")):
+        connection.send_error(msg["id"], "pin_busy", "Finish or resolve PIN operation before moving profiles")
+        return
+    # Existing profiles always keep their assigned slot; category changes never move a live PIN.
+    # Client-supplied slot changes are rejected, and new profiles receive a server-side allocation.
+    if old:
+        slot = old["slot"]
+        if "slot" in msg and msg["slot"] != slot:
+            connection.send_error(msg["id"], "slot_immutable", "Existing slot cannot be changed from panel")
+            return
+    else:
+        if "slot" in msg:
+            connection.send_error(msg["id"], "slot_automatic", "New profile slots are allocated by the server")
+            return
+        slot = allocate_slot(msg["category"], entry.options, runtime)
+        if slot is None:
+            connection.send_error(msg["id"], "no_free_slots", "No unreserved slots left in category")
+            return
+    managed = entry.options.get("managed_slots", {})
+    if any(p["slot"] == slot and p["id"] != profile_id for p in profiles) or managed.get(str(slot)) not in (None, profile_id):
+        connection.send_error(msg["id"], "slot_taken", "Slot reserved by another profile")
+        return
+    updated = {
+        "id": profile_id or uuid4().hex,
+        "name": name,
+        "slot": slot,
+        "category": msg["category"],
+        "person_entity_id": person or None,
+    }
+    new_profiles = [updated if p["id"] == profile_id else p for p in profiles] if old else [*profiles, updated]
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "profiles": new_profiles})
+    connection.send_result(msg["id"], {"profile_id": updated["id"], "slot": slot})
+
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/profile_mark_empty",
+    vol.Required("profile_id"): str,
+    vol.Required("confirm_physical_check"): vol.Equal(True),
+})
+def ws_profile_mark_empty(hass, connection, msg):
+    """Annotate an unknown legacy PIN slot; never send a lock command."""
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None)
+    if profile is None:
+        connection.send_error(msg["id"], "not_found", "Profile not found")
+        return
+    runtime = get_runtime(hass, entry)
+    if (not runtime or runtime.get("pending") or runtime.get("blocked_operation")
+            or runtime.get("expiry_hold") or entry.options.get("pin_inflight")
+            or entry.options.get("profile_delete_intent") or entry.options.get("expiry_job")):
+        connection.send_error(msg["id"], "operation_active", "Resolve PIN and expiry operations first")
+        return
+    slot = profile["slot"]
+    owner = entry.options.get("managed_slots", {}).get(str(slot))
+    if owner is not None:
+        connection.send_error(msg["id"], "managed_slot", "Use lock revocation for a managed PIN")
+        return
+    hass.config_entries.async_update_entry(
+        entry,
+        options=put_empty_note(entry.options, slot, profile["id"], "manual"),
+    )
+    connection.send_result(msg["id"], {"marked": True, "lock_command_sent": False})
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/profile_delete",
+    vol.Required("profile_id"): str,
+    vol.Required("confirm"): vol.Equal(True),
+    vol.Required("confirm_slot_owner"): vol.Equal(True),
+})
+@websocket_api.async_response
+async def ws_profile_delete(hass, connection, msg):
+    """Request PIN revocation first; retain profile until matching ACK or manual check."""
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None)
+    if not profile:
+        connection.send_error(msg["id"], "not_found", "Profile not found")
+        return
+    if entry.options.get("profile_delete_intent"):
+        connection.send_error(msg["id"], "deletion_pending", "Finish previous profile deletion")
+        return
+    if entry.options.get("rfid_operation") or active_for_profile(entry.options, profile["id"]):
+        connection.send_error(msg["id"], "rfid_still_linked", "Revoke and physically verify all RFID tags before deleting this profile")
+        return
+    if entry.options.get("expiry_job"):
+        connection.send_error(msg["id"], "expiry_close_first", "Finish/close expiry before deleting profiles")
+        return
+    runtime = get_runtime(hass, entry)
+    if not runtime or runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold"):
+        connection.send_error(msg["id"], "pin_busy", "Resolve PIN operation first")
+        return
+    slot = profile["slot"]
+    owner = entry.options.get("managed_slots", {}).get(str(slot))
+    if owner is not None and owner != profile["id"]:
+        connection.send_error(msg["id"], "slot_owned_by_other", "Slot is owned by another profile")
+        return
+    # Durable intent is stored BEFORE publish. Losing connection cannot silently
+    # remove the profile while a live credential may still exist.
+    intent = {"profile_id": profile["id"], "slot": slot, "requested_at": time()}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "profile_delete_intent": intent})
+    try:
+        error = await submit(hass, entry, slot, "delete", profile_id=profile["id"], legacy_confirmed=(owner is None))
+    except Exception:
+        # Command may have been published: never clear the intent on unexpected errors.
+        connection.send_error(msg["id"], "uncertain", "PIN removal uncertain. Profile kept; inspect PIN operation")
+        return
+    if error:
+        # If publish was uncertain, leave marker so physical verification can reconcile.
+        if error != "publish_uncertain":
+            options = dict(entry.options)
+            if options.get("profile_delete_intent") == intent:
+                options.pop("profile_delete_intent", None)
+                hass.config_entries.async_update_entry(entry, options=options)
+        connection.send_error(msg["id"], error, "Profile kept; PIN removal not confirmed: " + error)
+        return
+    connection.send_result(msg["id"], {"submitted": True, "awaiting_ack": True, "profile_deleted": False})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/profile_delete_cancel",
+    vol.Required("confirm"): vol.Equal(True),
+})
+def ws_profile_delete_cancel(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry or not entry.options.get("profile_delete_intent"):
+        connection.send_error(msg["id"], "not_pending", "No pending profile removal")
+        return
+    runtime = get_runtime(hass, entry)
+    if (not runtime or runtime.get("pending") or runtime.get("blocked_operation")
+            or runtime.get("expiry_hold") or entry.options.get("pin_inflight")):
+        connection.send_error(msg["id"], "pin_busy", "Resolve/verify the PIN operation before cancelling request")
+        return
+    opts = dict(entry.options)
+    opts.pop("profile_delete_intent", None)
+    hass.config_entries.async_update_entry(entry, options=opts)
+    connection.send_result(msg["id"], {"cancelled": True, "profile_preserved": True})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/pin_submit",
+    vol.Required("profile_id"): str,
+    vol.Required("operation"): vol.In(["add", "delete"]),
+    vol.Optional("pin"): str,
+    vol.Required("confirm"): vol.Equal(True),
+    vol.Optional("confirm_legacy_slot", default=False): bool,
+})
+@websocket_api.async_response
+async def ws_pin_submit(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    p = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None)
+    if not p:
+        connection.send_error(msg["id"], "not_found", "Profile not found")
+        return
+    if entry.options.get("rfid_operation"):
+        connection.send_error(msg["id"], "rfid_unresolved", "Verify RFID operation first")
+        return
+    job = entry.options.get("expiry_job") or {}
+    if is_locked(job):
+        connection.send_error(msg["id"], "expiry_armed", "A timed expiry is armed or unresolved; do not change PINs")
+        return
+    if job.get("state") == "confirmed":
+        connection.send_error(msg["id"], "expiry_close_first", "Close the confirmed expiry before creating more codes")
+        return
+    if job.get("state") == "failed_open" and not (msg["operation"] == "delete" and p["id"] == job.get("profile_id") and p["slot"] == job.get("slot")):
+        connection.send_error(msg["id"], "expiry_revoke_first", "Revoke failed expiry code first")
+        return
+    if entry.options.get("profile_delete_intent"):
+        connection.send_error(msg["id"], "deletion_pending", "Profile removal in progress")
+        return
+    owner = entry.options.get("managed_slots", {}).get(str(p["slot"]))
+    if msg["operation"] == "delete" and owner != p["id"]:
+        if owner is not None:
+            connection.send_error(msg["id"], "slot_owned_by_other", "Wrong profile for slot")
+            return
+        if msg.get("confirm_legacy_slot") is not True:
+            connection.send_error(msg["id"], "confirm_legacy_required", "Confirm legacy PIN slot belongs to this profile")
+            return
+    # No PIN, even in exception messages, is echoed back to browser or logger.
+    error = await submit(hass, entry, p["slot"], msg["operation"], msg.get("pin"), profile_id=p["id"], legacy_confirmed=(msg["operation"] == "delete" and owner is None and msg.get("confirm_legacy_slot") is True))
+    if error:
+        connection.send_error(msg["id"], error, "PIN operation not submitted: " + error)
+        return
+    connection.send_result(msg["id"], {"submitted": True, "status": "awaiting_ack"})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/pin_resolve",
+    vol.Required("success"): bool,
+    vol.Required("confirm"): vol.Equal(True),
+})
+@websocket_api.async_response
+async def ws_pin_resolve(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    result = resolve_uncertain(hass, entry, success=msg["success"])
+    if result:
+        connection.send_error(msg["id"], result, "Cannot resolve yet: " + result)
+        return
+    job = dict(entry.options.get("expiry_job") or {})
+    if job.get("state") == "uncertain":
+        job["state"] = "confirmed" if msg["success"] else "failed_open"
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
+        runtime = get_runtime(hass, entry)
+        if runtime:
+            runtime["expiry_hold"] = False
+    connection.send_result(msg["id"], {"resolved": True})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/schedule_save",
+    vol.Required("profile_id"): str,
+    vol.Required("schedule"): dict,
+})
+def ws_schedule_save(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    if not any(p["id"] == msg["profile_id"] for p in _profiles(entry)):
+        connection.send_error(msg["id"], "not_found", "Profile not found")
+        return
+    try:
+        schedule = validate_schedule(msg["schedule"])
+    except ValueError as exc:
+        connection.send_error(msg["id"], "invalid_schedule", str(exc))
+        return
+    job = entry.options.get("expiry_job") or {}
+    if is_locked(job) and job.get("profile_id") == msg["profile_id"]:
+        connection.send_error(msg["id"], "expiry_armed", "Resolve the expiry before editing this schedule")
+        return
+    schedules = dict(entry.options.get("schedules", {}))
+    schedules[msg["profile_id"]] = schedule
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "schedules": schedules})
+    connection.send_result(msg["id"], {"saved":True, "enforced":False})
+
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/expiry_arm",
+    vol.Required("profile_id"): str,
+    vol.Required("confirm"): vol.Equal(True),
+})
+def ws_expiry_arm(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    runtime = get_runtime(hass, entry)
+    if not runtime or runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold"):
+        connection.send_error(msg["id"], "pin_busy", "Resolve pending PIN operation first")
+        return
+    meta = runtime.get(TARGET_LOCK, {}).get("metadata", {})
+    if meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
+        connection.send_error(msg["id"], "unsupported", "Nimly Code PRO metadata not ready")
+        return
+    error, end, slot = arm_check(entry.options, msg["profile_id"])
+    if error:
+        connection.send_error(msg["id"], error, "Cannot arm: " + error)
+        return
+    job = {"profile_id": msg["profile_id"], "slot": slot, "end": entry.options["schedules"][msg["profile_id"]]["end"], "state": "armed"}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
+    record(hass, entry, "armed", slot=slot)
+    connection.send_result(msg["id"], {"armed": True, "end": job["end"]})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/expiry_cancel",
+    vol.Required("confirm"): vol.Equal(True),
+})
+def ws_expiry_cancel(hass, connection, msg):
+    entry = _entry(hass)
+    job = dict(entry.options.get("expiry_job") or {}) if entry else {}
+    if job.get("state") not in ("armed", "confirmed", "failed_open"):
+        connection.send_error(msg["id"], "not_cancellable", "An expiry is being processed or is unresolved")
+        return
+    if job["state"] == "failed_open" and entry.options.get("managed_slots", {}).get(str(job["slot"])) == job["profile_id"]:
+        connection.send_error(msg["id"], "still_active", "Revoke and verify the PIN before clearing this warning")
+        return
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": None})
+    record(hass, entry, "cancelled" if job.get("state") == "armed" else "cleared", slot=job.get("slot"))
+    connection.send_result(msg["id"], {"cleared": True})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/expiry_reconcile",
+    vol.Required("success"): bool,
+    vol.Required("confirm"): vol.Equal(True),
+})
+def ws_expiry_reconcile(hass, connection, msg):
+    entry = _entry(hass)
+    job = dict(entry.options.get("expiry_job") or {}) if entry else {}
+    runtime = get_runtime(hass, entry) if entry else None
+    if not runtime or job.get("state") != "uncertain" or runtime.get("pending"):
+        connection.send_error(msg["id"], "not_uncertain", "No unresolved expiry")
+        return
+    if time() - job.get("issued_at", time()) < 120:
+        connection.send_error(msg["id"], "cooldown", "Wait at least 2 minutes")
+        return
+    if runtime.get("blocked_operation"):
+        error = resolve_uncertain(hass, entry, success=msg["success"])
+        if error:
+            connection.send_error(msg["id"], error, error)
+            return
+    elif msg["success"]:
+        # Explicit physical verification is required. No PIN is stored or published.
+        options = dict(entry.options)
+        managed = dict(options.get("managed_slots", {}))
+        if managed.get(str(job["slot"])) == job["profile_id"]:
+            managed.pop(str(job["slot"]), None)
+        options["managed_slots"] = managed
+        options = put_empty_note(options, job["slot"], job.get("profile_id"), "manual")
+        options["test_slots"] = [x for x in options.get("test_slots", []) if x != job["slot"]]
+        hass.config_entries.async_update_entry(entry, options=options)
+        runtime["test_slots"].discard(job["slot"])
+    job["state"] = "confirmed" if msg["success"] else "failed_open"
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
+    record(hass, entry, "manual_checked_revoked" if msg["success"] else "manual_checked_active", slot=job.get("slot"))
+    runtime["expiry_hold"] = False
+    connection.send_result(msg["id"], {"resolved": True, "state": job["state"]})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/rfid_link",
+    vol.Required("profile_id"): str,
+    vol.Required("slot"): vol.All(vol.Coerce(int), vol.Range(min=1, max=999)),
+    vol.Optional("label", default="RFID-bricka"): vol.All(str, vol.Length(min=1, max=60)),
+    vol.Required("confirm_registered"): vol.Equal(True),
+})
+def ws_rfid_link(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry or not any(p["id"] == msg["profile_id"] for p in _profiles(entry)):
+        connection.send_error(msg["id"], "not_found", "Profile not found")
+        return
+    if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
+        connection.send_error(msg["id"], "operation_active", "Finish current operation first")
+        return
+    opts, error = link_rfid(entry.options, msg["profile_id"], msg["slot"], msg["label"].strip())
+    if error:
+        connection.send_error(msg["id"], error, error)
+        return
+    hass.config_entries.async_update_entry(entry, options=opts)
+    connection.send_result(msg["id"], {"linked": True, "credential_id": opts["rfid_credentials"][-1]["id"]})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/rfid_revoke",
+    vol.Required("credential_id"): str,
+    vol.Required("confirm_slot_owner"): vol.Equal(True),
+})
+@websocket_api.async_response
+async def ws_rfid_revoke(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    error = await revoke_rfid(hass, entry, get_runtime(hass, entry), msg["credential_id"])
+    if error:
+        connection.send_error(msg["id"], error, "RFID operation uncertain or blocked: " + error)
+        return
+    connection.send_result(msg["id"], {"submitted": True, "physical_verification_required": True})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/rfid_resolve",
+    vol.Required("success"): bool,
+    vol.Required("confirm_physical_test"): vol.Equal(True),
+})
+def ws_rfid_resolve(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    options, error = resolve_rfid(entry.options, msg["success"])
+    if error:
+        connection.send_error(msg["id"], error, error)
+        return
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"], {"verified": True, "revoked": msg["success"]})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/external_access_set",
+    vol.Required("profile_id"): str,
+    vol.Required("lock_id"): vol.In(list(EXTERNAL_LOCKS)),
+    vol.Required("has_access"): bool,
+    vol.Required("confirm_external"): vol.Equal(True),
+})
+def ws_external_access_set(hass, connection, msg):
+    """Record external access locally. This command never talks to MQTT, Zigbee, or the lock."""
+    entry = _entry(hass)
+    if not entry:
+        connection.send_error(msg["id"], "not_found", "Not configured")
+        return
+    if not any(p.get("id") == msg["profile_id"] for p in _profiles(entry)):
+        connection.send_error(msg["id"], "not_found", "Profile not found")
+        return
+    mapping = {k: list(v) for k, v in entry.options.get("external_access", {}).items() if isinstance(v, list)}
+    current = {lock_id for lock_id in mapping.get(msg["profile_id"], []) if lock_id in EXTERNAL_LOCKS}
+    if msg["has_access"]:
+        current.add(msg["lock_id"])
+    else:
+        current.discard(msg["lock_id"])
+    if current:
+        mapping[msg["profile_id"]] = sorted(current)
+    else:
+        mapping.pop(msg["profile_id"], None)
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "external_access": mapping})
+    connection.send_result(msg["id"], {
+        "saved": True,
+        "lock_id": msg["lock_id"],
+        "has_access": msg["has_access"],
+        "lock_command_sent": False,
+    })
+
+
+def register(hass: HomeAssistant):
+    for command in (ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
+        websocket_api.async_register_command(hass, command)

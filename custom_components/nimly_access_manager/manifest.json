@@ -1,0 +1,17 @@
+{
+  "domain": "nimly_access_manager",
+  "name": "Nimly Access Manager (multi-lock guarded beta)",
+  "version": "0.11.0b1",
+  "documentation": "https://www.zigbee2mqtt.io/devices/Nimly.html",
+  "dependencies": [
+    "mqtt",
+    "panel_custom",
+    "frontend"
+  ],
+  "codeowners": [
+    "@quietcircuit27"
+  ],
+  "config_flow": true,
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/quietcircuit27/nimly-access-manager/issues"
+}

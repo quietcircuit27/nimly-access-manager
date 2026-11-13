@@ -1,0 +1,193 @@
+"""One-lock, explicitly confirmed pilot PIN commands. Never persist the PIN.
+
+MQTT transmissions necessarily contain the PIN; do not enable verbose MQTT logging.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from time import monotonic, time
+from uuid import uuid4
+
+from homeassistant.components import mqtt
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+from .const import DOMAIN, SIGNAL_UPDATE, TARGET_LOCK
+from .pin_inventory import drop_empty_note, put_empty_note
+from .profile_cleanup import finish_profile_removal
+
+TIMEOUT_SECONDS = 45
+MANUAL_RECONCILE_DELAY_SECONDS = 120
+
+
+def valid_pin(pin: str, minimum: int = 4, maximum: int = 8) -> bool:
+    # Z2M exposes PIN as numeric; leading zero would be discarded by conversion.
+    return (
+        isinstance(pin, str)
+        and pin.isascii()
+        and pin.isdecimal()
+        and minimum <= len(pin) <= maximum
+        and not pin.startswith("0")
+    )
+
+
+def get_runtime(hass, entry):
+    return hass.data.get(DOMAIN, {}).get(entry.entry_id)
+
+
+def validate_target(runtime, slot: int, pin: str | None, kind: str) -> str | None:
+    if runtime is None:
+        return "not_ready"
+    lock = runtime[TARGET_LOCK]
+    meta = lock["metadata"]
+    if meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
+        return "unsupported"
+    if type(slot) is not int or not 1 <= slot <= 50:
+        return "invalid_slot"
+    count = lock["telemetry"].get("num_pin_users")
+    if isinstance(count, int) and count > 0 and slot > count:
+        return "invalid_slot"
+    if runtime.get("pending") is not None:
+        return "busy"
+    if runtime.get("blocked_operation") is not None:
+        return "manual_verification_required"
+    if kind == "delete" and slot not in runtime.get("test_slots", set()):
+        return "not_test_slot"
+    if kind == "add":
+        lo = lock["telemetry"].get("min_pin_length")
+        hi = lock["telemetry"].get("max_pin_length")
+        lo = lo if type(lo) is int and 1 <= lo <= 16 else 4
+        hi = hi if type(hi) is int and lo <= hi <= 16 else 8
+        if not valid_pin(pin, lo, hi):
+            return "invalid_pin"
+    return None
+
+
+def acknowledge(runtime, safe: dict, retained: bool = False) -> tuple[str, int] | None:
+    """Consume fresh converter response only if action and user slot match pending op."""
+    pending = runtime.get("pending")
+    if not pending or retained or monotonic() - pending["started"] > TIMEOUT_SECONDS:
+        return None
+    action = safe.get("action")
+    expected = "pin_code_added" if pending["kind"] == "add" else "pin_code_deleted"
+    if action != expected or safe.get("action_user") != pending["slot"]:
+        return None
+    runtime["pending"] = None
+    runtime["last_ack_profile"] = (pending["profile_id"], pending["slot"], pending["kind"]) if pending.get("profile_id") else None
+    runtime["pin_status"] = {"state": "acknowledged", "kind": pending["kind"], "slot": pending["slot"]}
+    if pending["kind"] == "add":
+        runtime["test_slots"].add(pending["slot"])
+    else:
+        runtime["test_slots"].discard(pending["slot"])
+    return pending["kind"], pending["slot"]
+
+
+async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, profile_id: str | None = None, scheduled: bool = False, legacy_confirmed: bool = False) -> str | None:
+    """Return error code or None. Sending is NOT confirmation of lock success."""
+    runtime = get_runtime(hass, entry)
+    if entry.options.get("rfid_operation"):
+        return "rfid_unresolved"
+    job = entry.options.get("expiry_job") or {}
+    if job.get("state") in ("armed", "submitted", "uncertain"):
+        if not (scheduled and job.get("state") == "submitted" and kind == "delete"
+                and job.get("slot") == slot and job.get("profile_id") == profile_id):
+            return "expiry_armed"
+    if job.get("state") == "confirmed":
+        return "finish_expiry_first"
+    if job.get("state") == "failed_open" and not (kind == "delete" and job.get("slot") == slot and job.get("profile_id") == profile_id):
+        return "revoke_failed_expiry_first"
+    error = validate_target(runtime, slot, pin, kind)
+    if profile_id is not None:
+        profile = next((p for p in entry.options.get("profiles", []) if p["id"] == profile_id and p["slot"] == slot), None)
+        if profile is None:
+            return "profile_mismatch"
+        owner = entry.options.get("managed_slots", {}).get(str(slot))
+        if owner is not None and owner != profile_id:
+            return "different_profile_owns_slot"
+        if kind == "delete" and owner != profile_id and not (legacy_confirmed and owner is None):
+            return "not_managed_profile"
+    if error and not (kind == "delete" and error == "not_test_slot" and profile_id is not None and (entry.options.get("managed_slots", {}).get(str(slot)) == profile_id or (legacy_confirmed and entry.options.get("managed_slots", {}).get(str(slot)) is None))):
+        return error
+    pending = {"id": uuid4().hex, "started": monotonic(), "kind": kind, "slot": slot, "profile_id": profile_id}
+    runtime["pending"] = pending
+    # Durable non-secret write-ahead marker: a restart must never silently clear an unconfirmed write.
+    hass.config_entries.async_update_entry(entry, options={**drop_empty_note(entry.options, slot), "pin_inflight": {
+        "kind": kind, "slot": slot, "profile_id": profile_id, "started_at": time(),
+    }})
+    runtime["pin_status"] = {"state": "awaiting_ack", "kind": kind, "slot": slot}
+    async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
+    data = {"user": slot, "user_type": "unrestricted", "user_enabled": True,
+            "pin_code": int(pin) if kind == "add" else None}
+    base = entry.data.get("base_topic", "zigbee2mqtt").strip("/")
+    try:
+        # Do not log payload; never retain access credentials in Mosquitto.
+        await mqtt.async_publish(hass, f"{base}/{TARGET_LOCK}/set",
+                                 json.dumps({"pin_code": data}, ensure_ascii=False),
+                                 qos=0, retain=False)
+    except Exception:  # Do not include exception text: may contain sensitive MQTT payload.
+        if runtime.get("pending") is pending:
+            runtime["pending"] = None
+            runtime["pin_status"] = {"state": "publish_uncertain", "kind": kind, "slot": slot}
+            runtime["blocked_operation"] = dict(entry.options.get("pin_inflight", {}))
+            async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
+        return "publish_uncertain"
+    finally:
+        # Release the local reference as soon as MQTT accepted publication.
+        data.clear()
+
+    async def timeout():
+        await asyncio.sleep(TIMEOUT_SECONDS)
+        if runtime.get("pending") is pending:
+            runtime["pending"] = None
+            runtime["blocked_operation"] = dict(entry.options.get("pin_inflight", {}))
+            runtime["pin_status"] = {"state": "uncertain_timeout", "kind": kind, "slot": slot}
+            async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
+
+    task = hass.async_create_task(timeout())
+    entry.async_on_unload(task.cancel)
+    return None
+
+
+def resolve_uncertain(hass, entry, *, success: bool) -> str | None:
+    """Admin-confirmed physical check; does not issue another command or expose a PIN."""
+    runtime = get_runtime(hass, entry)
+    if runtime is None:
+        return "not_ready"
+    blocked = runtime.get("blocked_operation")
+    if not blocked or runtime.get("pending") is not None:
+        return "nothing_to_resolve"
+    if time() - blocked.get("started_at", time()) < MANUAL_RECONCILE_DELAY_SECONDS:
+        return "cooldown_active"
+    slot = blocked["slot"]
+    kind = blocked["kind"]
+    profile_id = blocked.get("profile_id")
+    options = dict(entry.options)
+    managed = dict(options.get("managed_slots", {}))
+    slots = set(runtime.get("test_slots", set()))
+    if success:
+        if kind == "add":
+            slots.add(slot)
+            if profile_id and any(p["id"] == profile_id and p["slot"] == slot for p in options.get("profiles", [])):
+                managed[str(slot)] = profile_id
+        elif kind == "delete":
+            slots.discard(slot)
+            if profile_id and managed.get(str(slot)) == profile_id:
+                managed.pop(str(slot), None)
+    options.pop("pin_inflight", None)
+    options["managed_slots"] = managed
+    options["test_slots"] = sorted(slots)
+    if success and profile_id:
+        options = put_empty_note(options, slot, profile_id, "manual" if kind == "delete" else "")
+    intent = options.get("profile_delete_intent") or {}
+    if kind == "delete" and intent.get("profile_id") == profile_id and intent.get("slot") == slot:
+        if success:
+            options = finish_profile_removal(options, profile_id, slot)
+        else:
+            # Keep profile but permit an explicitly initiated retry later.
+            options.pop("profile_delete_intent", None)
+    hass.config_entries.async_update_entry(entry, options=options)
+    runtime["test_slots"] = slots
+    runtime["blocked_operation"] = None
+    runtime["pin_status"] = {"state": "manually_verified" if success else "manually_not_applied", "kind": kind, "slot": slot}
+    async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
+    return None

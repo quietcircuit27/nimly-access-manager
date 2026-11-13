@@ -1,0 +1,498 @@
+/* Nimly Access Manager 0.11 beta — person-first multi-lock mobile access overview. */
+const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// The lock uses Europe/Stockholm; never use the browser device time zone for wall-clock fields.
+function stockholmNowParts() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('sv-SE', {
+    timeZone:'Europe/Stockholm', year:'numeric', month:'2-digit', day:'2-digit',
+    hour:'2-digit', minute:'2-digit', hourCycle:'h23'
+  }).formatToParts(new Date()).filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
+  return {date:`${parts.year}-${parts.month}-${parts.day}`, hour:parts.hour, minute:parts.minute};
+}
+function renderDateTimeParts(prefix, value, title) {
+  const [date='', clock=''] = (value || '').split('T');
+  const [hour='', minute=''] = clock.split(':');
+  const hours = Array.from({length:24},(_,i)=>String(i).padStart(2,'0'));
+  const minutes = Array.from({length:60},(_,i)=>String(i).padStart(2,'0'));
+  const options = (values, selected, label) => `<option value="">${label}</option>` +
+    values.map(x=>`<option value="${x}" ${selected===x?'selected':''}>${x}</option>`).join('');
+  return `<fieldset class="dateparts"><legend>${title} (Stockholm)</legend>
+    <label>Datum<input id="${prefix}-date" data-datetime-part="${prefix}" type="date" value="${escapeHtml(date)}"></label>
+    <label>Timme<select id="${prefix}-hour" data-datetime-part="${prefix}">${options(hours,hour,'Timme')}</select></label>
+    <label>Minut<select id="${prefix}-minute" data-datetime-part="${prefix}">${options(minutes,minute,'Minut')}</select></label>
+    <button type="button" data-use-now="${prefix}">Använd nu</button>
+  </fieldset>`;
+}
+// Complete only missing fields, preserving every date/hour/minute explicitly picked by the user.
+function completeDateTimeParts(root, prefix, now=stockholmNowParts()) {
+  for (const part of ['date','hour','minute']) {
+    const input=root.querySelector(`#${prefix}-${part}`);
+    if(input && !input.value) input.value=now[part];
+  }
+}
+function readDateTimeParts(root,prefix) {
+  const date=root.querySelector(`#${prefix}-date`)?.value || '';
+  const hour=root.querySelector(`#${prefix}-hour`)?.value || '';
+  const minute=root.querySelector(`#${prefix}-minute`)?.value || '';
+  // Preserve the old behavior: completely blank start means 'now at save' in backend.
+  if(!date && !hour && !minute) return '';
+  if(!date || !hour || !minute) throw new Error('Datum och tid måste vara fullständiga.');
+  return `${date}T${hour}:${minute}`;
+}
+
+class NimlyAccessPanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({mode:'open'});
+    this.data = null;
+    this.loading = false;
+    this.dialog = null;
+    this.error = '';
+    this.notice = '';
+    this.lastFetch = 0;
+    this.fetching = false;
+    this.expandedProfileId = null;
+    this.diagnosticsOpen = false;
+  }
+  set hass(value) {
+    this._hass = value;
+    if (!this.data && !this.fetching) this.refresh();
+    // Do not rebuild the full panel for every unrelated Home Assistant state update.
+    // Nimly data is refreshed by the integration's own polling below.
+  }
+  set narrow(value) { this._narrow = value; }
+  set panel(value) { this._panel = value; }
+  connectedCallback() {
+    this.render();
+    this._interval = window.setInterval(() => { if (!this.dialog) this.refresh(); }, 12000);
+  }
+  disconnectedCallback() { window.clearInterval(this._interval); }
+  async refresh() {
+    if (!this._hass || this.fetching) return;
+    this.fetching = true;
+    try {
+      this.data = await this._hass.callWS({type:'nimly_access_manager/status'});
+      this.error = '';
+    } catch (err) {
+      this.error = 'Kunde inte hämta data: ' + (err.message || 'okänt fel');
+    } finally {
+      this.fetching = false;
+      this.render();
+    }
+  }
+  openEditor(id) {
+    const profile = (this.data?.profiles || []).find((p) => p.id === id);
+    this.dialog = {type:'profile', id, profile};
+    this.render();
+  }
+  openSchedule(id) {
+    const profile = (this.data?.profiles || []).find((p) => p.id === id);
+    if (!profile) return;
+    this.dialog = {type:'schedule', profile};
+    this.render();
+  }
+  openPin(id, operation) {
+    if (this.loading || this.data?.pin_blocked || this.data?.pin_status?.state === "awaiting_ack") { this.error = "Vänta tills PIN-operationen är klar eller manuellt verifierad."; this.render(); return; }
+    const profile = (this.data?.profiles || []).find((p) => p.id === id);
+    if (!profile) return;
+    this.dialog = {type:'pin', profile, operation};
+    this.render();
+  }
+  closeDialog() { this.dialog = null; this.render(); }
+  async run(command, confirmationMessage) {
+    if (this.loading) return;
+    if (confirmationMessage && !window.confirm(confirmationMessage)) return;
+    this.loading = true;
+    this.error = '';
+    this.render();
+    try {
+      await this._hass.callWS(command);
+      this.notice = command.type === 'nimly_access_manager/pin_submit'
+        ? 'Kommando skickat. Vänta på kvittens och testa vid dörren.'
+        : command.type === 'nimly_access_manager/profile_delete'
+        ? 'Radering begärd. Profilen behålls tills låset har bekräftat att PIN-koden raderats.'
+        : 'Uppgifterna sparades.';
+      this.dialog = null;
+      await this.refresh();
+    } catch (err) {
+      this.error = err.message || 'Åtgärden misslyckades';
+    } finally {
+      this.loading = false;
+      this.render();
+    }
+  }
+  bindEvents() {
+    const root = this.shadowRoot;
+    root.querySelector('[data-act="refresh"]')?.addEventListener('click', () => this.refresh());
+    root.querySelector('[data-act="create"]')?.addEventListener('click', () => this.openEditor(null));
+    root.querySelectorAll('[data-profile-toggle]').forEach(el => el.addEventListener('click', () => this.toggleProfile(el.dataset.profileToggle)));
+    root.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', () => this.openEditor(el.dataset.edit)));
+    root.querySelectorAll('[data-schedule]').forEach(el => el.addEventListener('click', () => this.openSchedule(el.dataset.schedule)));
+    root.querySelector('[data-act="saveschedule"]')?.addEventListener('click', () => this.saveSchedule());
+    root.querySelectorAll('[data-datetime-part]').forEach(el=>el.addEventListener('change',()=>{
+      if (!el.value) return; // Clearing a field is intentional; only fill on an actual selection.
+      completeDateTimeParts(root,el.dataset.datetimePart);
+    }));
+    root.querySelectorAll('[data-use-now]').forEach(el=>el.addEventListener('click',()=>{
+      const now=stockholmNowParts();
+      for(const part of ['date','hour','minute']) root.querySelector(`#${el.dataset.useNow}-${part}`).value=now[part];
+    }));
+    root.querySelectorAll('[data-external-access]').forEach(el=>el.addEventListener('click',()=>this.setExternalAccess(el.dataset.profileId, el.dataset.externalAccess, el.dataset.hasAccess === 'true')));
+    root.querySelectorAll('[data-rfid-link]').forEach(el=>el.addEventListener('click',()=>this.openRfidLink(el.dataset.rfidLink)));
+    root.querySelectorAll('[data-rfid-revoke]').forEach(el=>el.addEventListener('click',()=>this.revokeRfid(el.dataset.rfidRevoke)));
+    root.querySelectorAll('[data-rfid-resolve]').forEach(el=>el.addEventListener('click',()=>this.resolveRfid(el.dataset.rfidResolve==='yes')));
+    root.querySelector('[data-act="linkrfid"]')?.addEventListener('click',()=>this.saveRfidLink());
+    root.querySelectorAll('[data-pin]').forEach(el => el.addEventListener('click', () => this.openPin(el.dataset.pin, el.dataset.op)));
+    root.querySelectorAll('[data-mark-empty]').forEach(el => el.addEventListener('click', () => this.markEmpty(el.dataset.markEmpty)));
+    root.querySelector('[data-act="cancel"]')?.addEventListener('click', () => this.closeDialog());
+    root.querySelector('[data-act="save"]')?.addEventListener('click', () => this.saveProfile());
+    root.querySelector('[data-act="remove"]')?.addEventListener('click', () => this.deleteProfile());
+    root.querySelector('[data-act="cancel-delete"]')?.addEventListener('click', () => this.run({type:'nimly_access_manager/profile_delete_cancel',confirm:true}, 'Avbryt endast borttagningsbegäran? Profilen behålls. Detta återkallar INTE någon kod. Fortsätt endast om PIN-operationen är avslutad och verifierad.'));
+    root.querySelector('[data-act="submitpin"]')?.addEventListener('click', () => this.submitPin());
+    root.querySelectorAll('[data-expiry-arm]').forEach(el => el.addEventListener('click', () => this.armExpiry(el.dataset.expiryArm)));
+    root.querySelector('[data-act="expiry-clear"]')?.addEventListener('click', () => this.clearExpiry());
+    root.querySelector('[data-act="refresh-diagnostics"]')?.addEventListener('click', () => this.refresh());
+    root.querySelectorAll('[data-expiry-reconcile]').forEach(el => el.addEventListener('click', () => this.resolveExpiry(el.dataset.expiryReconcile === 'yes')));
+    root.querySelectorAll('[data-verify]').forEach(el => el.addEventListener('click', () => this.resolvePin(el.dataset.verify === "yes")));
+  }
+  setExternalAccess(profileId, lockId, hasAccess) {
+    const p = (this.data?.profiles || []).find(profile => profile.id === profileId);
+    const lock = (this.data?.locks || []).find(item => item.id === lockId);
+    if (!p || !lock || lock.management !== 'external') return;
+    const verb = hasAccess ? 'markera att personen har' : 'ta bort den lokala markeringen för';
+    this.run({type:'nimly_access_manager/external_access_set', profile_id:p.id, lock_id:lock.id, has_access:hasAccess, confirm_external:true},
+      `${verb} access till ${lock.name}? Detta är endast en lokal anteckning i Nimly Access Manager. Inget kommando skickas till ${lock.name} eller Nimly Connect.`);
+  }
+  toggleProfile(id) {
+    if (!id) return;
+    this.expandedProfileId = this.expandedProfileId === id ? null : id;
+    this.render();
+  }
+  openRfidLink(id) {
+    const profile=(this.data?.profiles||[]).find(p=>p.id===id);
+    if(!profile)return;
+    this.dialog={type:'rfid',profile};this.render();
+  }
+  saveRfidLink() {
+    const p=this.dialog?.profile;
+    if(!p)return;
+    const slot=Number(this.shadowRoot.querySelector('#rfid-slot')?.value);
+    const label=this.shadowRoot.querySelector('#rfid-label')?.value.trim()||'RFID-bricka';
+    if(!Number.isInteger(slot)||slot<1||slot>999){this.error='Välj RFID-plats 1–999.';this.render();return;}
+    this.run({type:'nimly_access_manager/rfid_link',profile_id:p.id,slot,label,confirm_registered:true},
+      `Koppla RFID-plats ${slot} till ${p.name}? Kontrollera att du registrerat brickan på denna plats på Huvudentré och har verifierat platsnumret genom en RFID-upplåsning. Kopplingen skickar inget till låset.`);
+  }
+  revokeRfid(id) {
+    const tag=(this.data?.profiles||[]).flatMap(p=>p.rfid_tags||[]).find(t=>t.id===id);
+    if(!tag)return;
+    this.run({type:'nimly_access_manager/rfid_revoke',credential_id:id,confirm_slot_owner:true},
+      `RADERA RFID-bricka ${tag.label}, plats ${tag.slot}, på Huvudentré? Kontrollera noggrant att detta är brickans faktiska plats. Dörren ska vara öppen. Kommandot skickas EN gång; därefter krävs fysisk verifiering innan annan kodhantering.`);
+  }
+  resolveRfid(success) {
+    const op=this.data?.rfid_operation;
+    if(!op)return;
+    this.run({type:'nimly_access_manager/rfid_resolve',success,confirm_physical_test:true},
+      `Har du väntat minst två minuter och FYSISKT TESTAT RFID-brickan på plats ${op.slot} med ÖPPEN dörr? Bekräftar du att brickan ${success?'INTE längre fungerar':'FORTFARANDE fungerar'}? Inget nytt kommando skickas.`);
+  }
+  saveSchedule() {
+    const p = this.dialog?.profile;
+    if (!p) return;
+    const root = this.shadowRoot;
+    const mode = root.querySelector('#sched-mode')?.value || 'permanent';
+    let schedule = {mode};
+    if (mode === 'range') {
+      try {
+        schedule.start = readDateTimeParts(root,'sched-start');
+        schedule.end = readDateTimeParts(root,'sched-end');
+      } catch (err) {
+        this.error = err.message;
+        // Do not re-render: that would wipe the partially edited form.
+        const message = root.querySelector('[data-schedule-error]');
+        if (message) message.textContent = this.error;
+        return;
+      }
+      if (!schedule.end) {
+        this.error = 'Välj ett slutdatum eller en sluttid.';
+        const message = root.querySelector('[data-schedule-error]');
+        if (message) message.textContent = this.error;
+        return;
+      }
+    }
+    if (mode === 'weekly') {
+      schedule.days = [...root.querySelectorAll('[data-weekday]:checked')].map(x => Number(x.value));
+      schedule.start_time = root.querySelector('#sched-start-time')?.value || '';
+      schedule.end_time = root.querySelector('#sched-end-time')?.value || '';
+    }
+    this.run({type:'nimly_access_manager/schedule_save',profile_id:p.id,schedule});
+  }
+  saveProfile() {
+    const root = this.shadowRoot;
+    const name = root.querySelector('#profile-name')?.value.trim();
+    const category = root.querySelector('#profile-category')?.value;
+    const person_entity_id = root.querySelector('#profile-person')?.value || '';
+    if (!name) {
+      this.error = 'Ange profilens namn.'; this.render(); return;
+    }
+    const command = {type:'nimly_access_manager/profile_save',name,category,person_entity_id};
+    if (this.dialog?.id) command.profile_id = this.dialog.id;
+    this.run(command);
+  }
+  markEmpty(id) {
+    const p = (this.data?.profiles || []).find(profile => profile.id === id);
+    if (!p) return;
+    this.run({type:'nimly_access_manager/profile_mark_empty',profile_id:p.id,confirm_physical_check:true},
+      `Markera PIN-plats ${p.slot} för ${p.name} som tom enligt din egen kontroll? `+
+      'Detta skickar INGET till låset, verifierar INTE alla tidigare koder och återkallar INGEN tagg. '+
+      'Fortsätt bara om du själv är säker på att PIN-platsen inte används.');
+  }
+  deleteProfile() {
+    const p = this.dialog?.profile;
+    if (!p) return;
+    this.run({type:'nimly_access_manager/profile_delete',profile_id:p.id,confirm:true,confirm_slot_owner:true},
+      `Ta bort ${p.name} och återkalla eventuell PIN på Huvudentré plats ${p.slot}? Bekräfta att plats ${p.slot} faktiskt tillhör denna profil, även om koden är äldre. Radering skickas till låset FÖRST. Profilen behålls tills kvittens eller fysisk verifiering. Det kan ta bort en fungerande PIN. RFID-taggar måste vara verifierat återkallade FÖRST, annars blockeras borttagningen. Fingeravtryck återkallas fortfarande separat på låset. Fortsätt?`);
+  }
+  submitPin() {
+    const {profile, operation} = this.dialog || {};
+    if (!profile) return;
+    const el = this.shadowRoot.querySelector('#pin-input');
+    const pin = operation === 'add' ? (el?.value || '') : undefined;
+    if (el) el.value = ''; // Clear DOM reference before any asynchronous operation.
+    const command = {type:'nimly_access_manager/pin_submit',profile_id:profile.id,operation,confirm:true};
+    if (operation === 'delete' && !profile.managed) command.confirm_legacy_slot = true;
+    if (operation === 'add') command.pin = pin;
+    const message = operation === 'add'
+      ? `Programmera PIN på ${profile.name}, automatiskt tilldelad användarplats ${profile.slot}? KONTROLLERA att den fysiska platsen är ledig: integrationen kan inte läsa alla befintliga PIN-platser. Kommandot kan skriva över en existerande kod. Håll dörren öppen.`
+      : `Återkalla PIN på ${profile.name}, användarplats ${profile.slot}? ${profile.managed?'':'Äldre kod: systemet kan inte verifiera ägarskapet. KONTROLLERA att platsen tillhör denna profil innan du fortsätter. '}Detta kan ta bort personens tillträde.`;
+    this.run(command, message);
+    // The password exists only in the transient command and never in persistent state.
+  }
+  resolvePin(success) {
+    const pin = this.data?.pin_status || {};
+    const action = pin.kind === 'delete' ? 'radering' : 'programmering';
+    const check = success ? 'verifierat att operationen genomfördes' : 'verifierat att operationen INTE genomfördes';
+    this.run({type:'nimly_access_manager/pin_resolve',success,confirm:true},
+      `Bekräfta först fysisk kontroll med öppen dörr. Har du ${check} för ${action} på plats ${pin.slot}? ` +
+      'Detta skickar inget nytt låskommando. Minst två minuter måste ha passerat.');
+  }
+  armExpiry(id) {
+    const p = (this.data?.profiles||[]).find(x => x.id === id);
+    if (!p) return;
+    this.run({type:'nimly_access_manager/expiry_arm',profile_id:p.id,confirm:true},
+      `Aktivera EN automatisk radering för ${p.name} (plats ${p.slot}) vid ${p.schedule?.end}? PIN-koden måste redan vara programmerad och testad. Systemet aktiverar ingen kod vid start. Om Home Assistant eller Zigbee ligger nere kan PIN-koden fortsätta fungera efter sluttiden.`);
+  }
+  clearExpiry() {
+    this.run({type:'nimly_access_manager/expiry_cancel',confirm:true},
+      'Avsluta den här tidsstyrningen? För en aktiv tidsstyrning AVBRYTS då framtida automatisk återkallelse. Gör endast detta om det är avsikten.');
+  }
+  resolveExpiry(success) {
+    this.run({type:'nimly_access_manager/expiry_reconcile',success,confirm:true},
+      `Har du med ÖPPEN dörr fysiskt verifierat att den utgångna koden ${success?'inte längre fungerar':'fortfarande fungerar'}? Vänta minst två minuter efter raderingsförsöket. Detta skickar inget nytt kommando.`);
+  }
+  renderDialog() {
+    const d = this.dialog;
+    if (!d) return '';
+    if(d.type==='rfid')return `<section class="modal"><h2>Koppla RFID till ${escapeHtml(d.profile.name)}</h2>
+      <p class="warning">Registrera RFID-brickan på Huvudentrés knappsats. Testa upplåsning och kontrollera att user_slot är samma som här. Detta formulär programmerar INTE brickan.</p>
+      <label>RFID-plats (1–999)<input id="rfid-slot" type="number" min="1" max="999" autocomplete="off"></label>
+      <label>Beskrivning<input id="rfid-label" maxlength="60" placeholder="Till exempel nyckelbricka 1" autocomplete="off"></label>
+      <div class="actions"><button data-act="cancel">Avbryt</button><button class="primary" data-act="linkrfid">Koppla bricka</button></div></section>`;
+    if (d.type === 'profile') {
+      const p = d.profile || {};
+      const categories = [['family','Familj'],['guest','Gäst'],['service','Hantverkare']];
+      const persons = Object.values(this._hass?.states || {}).filter(s => s.entity_id.startsWith('person.'));
+      const options = `<option value="">Ingen koppling</option>` + persons.map((s) =>
+        `<option value="${escapeHtml(s.entity_id)}" ${s.entity_id===p.person_entity_id?'selected':''}>${escapeHtml(s.attributes.friendly_name || s.entity_id)}</option>`).join('');
+      return `<section class="modal"><h2>${d.id?'Redigera användare':'Ny användare'}</h2>
+        <label>Namn<input id="profile-name" maxlength="60" value="${escapeHtml(p.name || '')}" autocomplete="off"></label>
+        <label>Kategori<select id="profile-category">${categories.map(([value,text])=>`<option value="${value}" ${(p.category===value || (value==='family' && p.category==='other'))?'selected':''}>${text}</option>`).join('')}</select></label>
+        <label>Home Assistant-person<select id="profile-person">${options}</select></label>
+        <p class="fine">${d.id ? `Tilldelad användarplats: <strong>${escapeHtml(p.slot)}</strong> (behålls även om kategorin ändras).` : `Användarplats väljs automatiskt vid sparande. Familj: 3–29 · Gäst: 30–39 · Hantverkare: 40–49.`}</p>
+        <p class="fine">Aktiva RFID-taggar måste återkallas och kontrolleras fysiskt innan profilen får tas bort. Borttagning via panelen raderar endast PIN efter att RFID är verifierat återkallat.</p><p class="fine">En profiländring ändrar inte någon PIN. Lediga platser baseras på integrationens register, inte en avläsning av låset. Kontrollera därför att platsen inte används direkt i låset innan första PIN-programmeringen.</p>
+        <div class="actions"><button data-act="cancel">Avbryt</button>${d.id?'<button class="danger" data-act="remove">Återkalla PIN och ta bort profil</button>':''}<button class="primary" data-act="save">Spara profil</button></div></section>`;
+    }
+    if (d.type === 'schedule') {
+      const p=d.profile; const s=p.schedule||{mode:'permanent'};
+      const days=['Mån','Tis','Ons','Tor','Fre','Lör','Sön'];
+      return `<section class="modal"><h2>Schema: ${escapeHtml(p.name)}</h2>
+        <p class="alert"><strong>Pilot:</strong> Datumintervall kan efter särskilt godkännande användas för en automatisk engångs-RADERING vid sluttid. Starttid aktiverar ingen kod. Veckoscheman verkställs inte.</p>
+        <label>Typ<select id="sched-mode"><option value="permanent" ${s.mode==='permanent'?'selected':''}>Ingen tidsbegränsning</option><option value="range" ${s.mode==='range'?'selected':''}>Från–till, datum och tid</option><option value="weekly" ${s.mode==='weekly'?'selected':''}>Veckoschema</option></select></label>
+        <div id="sched-range" style="display:${s.mode==='range'?'block':'none'}">
+          ${renderDateTimeParts('sched-start',s.mode==='range'?s.start:'','Start – lämna allt tomt för nu')}
+          ${renderDateTimeParts('sched-end',s.mode==='range'?s.end:'','Slut')}
+          <p class="fine">Väljer du bara en timme eller minut fylls övriga tomma fält med dagens datum och aktuell tid i Stockholm. Du kan alltid ändra de föreslagna värdena. Helt tom start = nu när du sparar. Tidigare sparade värden behålls.</p>
+          <p class="warning" data-schedule-error role="alert"></p>
+        </div>
+        <div id="sched-weekly" style="display:${s.mode==='weekly'?'block':'none'}"><div class="weekdays">${days.map((name,i)=>`<label style="display:inline-flex;align-items:center;margin:5px"><input type="checkbox" style="width:auto;margin-right:5px" data-weekday value="${i}" ${(s.days||[]).includes(i)?'checked':''}>${name}</label>`).join('')}</div><label>Från klockan<input id="sched-start-time" type="time" value="${escapeHtml(s.mode==='weekly'?s.start_time:'09:00')}"></label><label>Till klockan<input id="sched-end-time" type="time" value="${escapeHtml(s.mode==='weekly'?s.end_time:'17:00')}"></label><p class="fine">Övernattsscheman stöds inte i denna förhandsversion.</p></div>
+        <div class="actions"><button data-act="cancel">Avbryt</button><button class="primary" data-act="saveschedule">Spara schema</button></div></section>`;
+    }
+    const p = d.profile;
+    const add = d.operation === 'add';
+    return `<section class="modal"><h2>${add?'Programmera PIN':'Återkalla PIN'}</h2>
+      <p><strong>${escapeHtml(p.name)}</strong> · Huvudentré · användarplats ${escapeHtml(p.slot)}</p>
+      ${add?'<label>Ny PIN (visas inte)<input id="pin-input" type="password" inputmode="numeric" autocomplete="new-password" placeholder="4–8 siffror (enligt låsets gränser)"></label>':''}
+      <p class="warning">${add?'Befintlig kod på denna plats kan skrivas över.':'För äldre koder måste du själv kontrollera att platsnumret hör till rätt person.'} Kommandon kan få timeout även om de lyckats. Verifiera alltid fysiskt med öppen dörr.</p>
+      <div class="actions"><button data-act="cancel">Avbryt</button><button class="${add?'primary':'danger'}" data-act="submitpin">${add?'Skicka PIN':'Radera PIN'}</button></div>
+    </section>`;
+  }
+  render() {
+    // Preserve native <details> state before replacing the shadow DOM.
+    // Without this, the diagnostics section collapses on every background refresh.
+    const existingDiagnostics = this.shadowRoot?.querySelector('details.diagnostics');
+    if (existingDiagnostics) this.diagnosticsOpen = existingDiagnostics.open;
+
+    const d = this.data;
+    const profiles = d?.profiles || [];
+    const pin = d?.pin_status || {};
+    const expiry = d?.expiry_job || null;
+    const blocked = Boolean(d?.pin_blocked) || Boolean(expiry && ["armed","submitted","uncertain","confirmed"].includes(expiry.state)) || pin.state === "awaiting_ack";
+    const uncertain = Boolean(d?.pin_blocked);
+    const deleting = d?.profile_delete_intent;
+    const eligibilityTexts = {expiry_exists:'En annan tidsstyrning är aktiv eller behöver avslutas',guest_or_service_only:'Välj kategori Gäst eller Hantverkare via Redigera',invalid_schedule:'Schemat är ogiltigt – öppna Schema och spara igen',date_range_only:'Välj Datumintervall under Schema',not_inside_window:'Starttiden måste ha passerat och sluttiden ligga i framtiden',expiry_window_limits:'Sluttiden måste ligga minst 2 minuter och högst 30 dagar framåt',pin_not_managed:'PIN måste vara kvitterad genom profilhanteringen'};
+    const inventoryText = {
+      managed: 'PIN programmerad – kvitterad',
+      cleared_ack: 'PIN-radering kvitterad (senaste kända status)',
+      marked_empty: 'PIN-plats manuellt markerad tom – ej avläst från låset',
+      unknown: 'PIN-status okänd – ingen bekräftad profil-PIN'
+    };
+    const activeRfidFor = (p) => (p.rfid_tags || []).filter(t => t.state !== 'revoked');
+    const hasRfidIssue = (p) => Boolean(d?.rfid_operation && (p.rfid_tags || []).some(t => t.id === d.rfid_operation.credential_id));
+    const profileStatus = (p) => {
+      const pinIssue = pin.slot === p.slot && ['awaiting_ack','uncertain_timeout','publish_uncertain'].includes(pin.state);
+      const expiryIssue = expiry?.profile_id === p.id && ['uncertain','failed_open'].includes(expiry.state);
+      const deleteIssue = deleting?.profile_id === p.id;
+      if (pinIssue || hasRfidIssue(p) || expiryIssue || deleteIssue) return {key:'attention', label:'Kontrollera', symbol:'!'};
+      const externalCount = (p.external_access || []).length;
+      if (p.managed || activeRfidFor(p).length || externalCount) return {key:'active', label:'Aktiv', symbol:'✓'};
+      return {key:'inactive', label:'Ingen access', symbol:'–'};
+    };
+    const credentialSummary = (p) => {
+      const managedActive = Boolean(p.managed || activeRfidFor(p).length);
+      const externalCount = (p.external_access || []).length;
+      const lockCount = (managedActive ? 1 : 0) + externalCount;
+      const parts = [];
+      if (p.managed) parts.push('PIN');
+      if (activeRfidFor(p).length) parts.push('RFID');
+      if (externalCount) parts.push('extern');
+      return lockCount ? `${lockCount} lås · ${parts.join(' + ')}` : 'Ingen aktiv access';
+    };
+    const scheduleText = (p) => {
+      const s = p.schedule || {mode:'permanent'};
+      if (s.mode === 'range') return `${s.start || 'nu'} → ${s.end || 'okänt slut'}`;
+      if (s.mode === 'weekly') {
+        const days = ['Mån','Tis','Ons','Tor','Fre','Lör','Sön'];
+        return `${(s.days || []).map(i => days[i]).filter(Boolean).join(', ') || 'Veckoschema'} · ${s.start_time || '–'}–${s.end_time || '–'}`;
+      }
+      return 'Ingen tidsbegränsning definierad';
+    };
+    const avatarHtml = (p) => {
+      const state = p.person_entity_id ? this._hass?.states?.[p.person_entity_id] : null;
+      const picture = state?.attributes?.entity_picture;
+      const initial = escapeHtml((p.name || '?').slice(0,1).toUpperCase());
+      return picture
+        ? `<img src="${escapeHtml(picture)}" alt="" loading="lazy">`
+        : `<span aria-hidden="true">${initial}</span>`;
+    };
+    const renderProfileTile = (p) => {
+      const status = profileStatus(p);
+      const expanded = this.expandedProfileId === p.id;
+      return `<button type="button" class="person-tile status-${status.key}" data-profile-toggle="${escapeHtml(p.id)}" aria-expanded="${expanded?'true':'false'}" aria-label="${escapeHtml(p.name)} – ${escapeHtml(status.label)}">
+        <span class="avatar-wrap"><span class="person-avatar">${avatarHtml(p)}</span><span class="status-badge status-${status.key}" aria-hidden="true">${status.symbol}</span></span>
+        <span class="person-name">${escapeHtml(p.name)}</span>
+        <span class="person-summary">${escapeHtml(credentialSummary(p))}</span>
+        <span class="status-text status-${status.key}">${escapeHtml(status.label)}</span>
+      </button>`;
+    };
+    const renderExpandedProfile = (p) => {
+      const status = profileStatus(p);
+      const activeRfid = activeRfidFor(p);
+      const pinText = inventoryText[p.pin_inventory_state] || inventoryText.unknown;
+      const pinClass = p.managed ? 'good' : 'quiet';
+      const scheduleIsPreview = p.schedule?.mode === 'weekly' || (p.schedule?.mode === 'range' && expiry?.profile_id !== p.id);
+      return `<section class="profile-expanded" aria-label="Detaljer för ${escapeHtml(p.name)}">
+        <div class="expanded-head">
+          <div><p class="eyebrow">Användare</p><h3>${escapeHtml(p.name)}</h3><p class="expanded-summary">${escapeHtml(credentialSummary(p))}</p></div>
+          <div class="expanded-head-actions"><span class="status-pill status-${status.key}">${escapeHtml(status.label)}</span><button type="button" data-profile-toggle="${escapeHtml(p.id)}" aria-label="Stäng ${escapeHtml(p.name)}">Stäng</button></div>
+        </div>
+        <div class="lock-card">
+          <div class="lock-card-head"><div><span class="lock-icon" aria-hidden="true">⌂</span><strong>${escapeHtml(d?.lock_name || 'Huvudentré')}</strong></div><span class="access-pill status-${status.key}">${escapeHtml(status.label)}</span></div>
+          <div class="access-facts">
+            <div><span>PIN</span><strong class="${pinClass}">${escapeHtml(p.managed ? 'Aktiv' : 'Ej bekräftad')}</strong><small>${escapeHtml(pinText)}</small></div>
+            <div><span>RFID</span><strong>${activeRfid.length ? `${activeRfid.length} aktiv${activeRfid.length===1?'':'a'}` : 'Ingen'}</strong><small>${activeRfid.length ? 'Kopplad till användaren' : 'Ingen kopplad bricka'}</small></div>
+            <div><span>Giltighet</span><strong>${escapeHtml(p.schedule?.mode === 'range' ? 'Datumintervall' : p.schedule?.mode === 'weekly' ? 'Veckoschema' : 'Permanent')}</strong><small>${escapeHtml(scheduleText(p))}</small></div>
+          </div>
+          ${scheduleIsPreview ? `<p class="inline-note">Schemat är sparat som policy/förhandsvisning och styr inte automatiskt access${p.schedule?.mode==='range'?' förrän en engångsradering uttryckligen aktiveras':''}.</p>` : ''}
+          ${activeRfid.length ? `<div class="credential-list"><strong>RFID-brickor</strong>${activeRfid.map(t=>`<div class="credential-row"><span>${escapeHtml(t.label)} · plats ${escapeHtml(t.slot)}</span><button class="danger compact" ${d?.rfid_operation || blocked || pin.state==='awaiting_ack' || expiry?'disabled':''} data-rfid-revoke="${escapeHtml(t.id)}">Återkalla</button></div>`).join('')}</div>` : ''}
+          <div class="access-actions">
+            <button data-edit="${escapeHtml(p.id)}">Redigera användare</button>
+            <button data-schedule="${escapeHtml(p.id)}">Schema</button>
+            <button data-rfid-link="${escapeHtml(p.id)}" ${d?.rfid_operation?'disabled':''}>+ Koppla RFID</button>
+            <button ${blocked?'disabled':''} data-pin="${escapeHtml(p.id)}" data-op="add">${p.managed?'Byt PIN':'Skapa PIN'}</button>
+            ${p.managed ? `<button class="danger" ${blocked?'disabled':''} data-pin="${escapeHtml(p.id)}" data-op="delete">Återkalla PIN</button>` : ''}
+            ${p.schedule?.mode === 'range' && expiry?.profile_id!==p.id ? `<button ${p.expiry_eligibility || blocked || expiry ? 'disabled' : `class="primary" data-expiry-arm="${escapeHtml(p.id)}"`}>Aktivera automatisk sluttid</button>` : ''}
+          </div>
+          ${!p.managed ? `<details class="advanced"><summary>Avancerat – äldre PIN</summary><p class="fine">Låset kan innehålla en tidigare programmerad PIN. En tom-markering är endast en lokal anteckning.</p><button class="danger" ${blocked?'disabled':''} data-pin="${escapeHtml(p.id)}" data-op="delete">Återkalla äldre PIN på plats ${escapeHtml(p.slot)}</button><button ${blocked?'disabled':''} data-mark-empty="${escapeHtml(p.id)}">Markera PIN-plats som tom</button></details>` : ''}
+        </div>
+        ${(d?.locks || []).filter(lock => lock.management === 'external').map(lock => {
+          const marked = (p.external_access || []).includes(lock.id);
+          return `<div class="lock-card external-lock-card">
+            <div class="lock-card-head"><div><span class="lock-icon" aria-hidden="true">⌂</span><strong>${escapeHtml(lock.name)}</strong></div><span class="access-pill ${marked?'status-active':'status-inactive'}">${marked?'Markerad access':'Ingen markerad access'}</span></div>
+            <div class="access-facts">
+              <div><span>Hantering</span><strong>Extern</strong><small>${escapeHtml(lock.provider || 'Extern tjänst')}</small></div>
+              <div><span>Status</span><strong>${marked?'Access markerad':'Ingen access markerad'}</strong><small>Ej verifierad av integrationen</small></div>
+              <div><span>Styrning</span><strong>Avstängd</strong><small>Inga låskommandon kan skickas</small></div>
+            </div>
+            <p class="inline-note">Den här uppgiften är endast lokal dokumentation. Nimly Access Manager läser eller ändrar inte ${escapeHtml(lock.name)}.</p>
+            <div class="access-actions"><button data-external-access="${escapeHtml(lock.id)}" data-profile-id="${escapeHtml(p.id)}" data-has-access="${marked?'false':'true'}">${marked?'Ta bort accessmarkering':'Markera att access finns'}</button></div>
+          </div>`;
+        }).join('')}
+        <details class="profile-tech"><summary>Tekniska detaljer</summary><dl><div><dt>PIN-plats</dt><dd>${escapeHtml(p.slot)}</dd></div><div><dt>HA Person</dt><dd>${escapeHtml(p.person_entity_id || 'Ingen koppling')}</dd></div><div><dt>PIN-register</dt><dd>${escapeHtml(p.pin_inventory_state || 'unknown')}</dd></div><div><dt>Schemafönster</dt><dd>${escapeHtml(p.schedule_preview?.window || 'not_configured')}</dd></div></dl></details>
+      </section>`;
+    };
+    // Legacy 'other' is displayed as Familj without altering stored credentials.
+    const groupDefs = [
+      {key:'family', title:'Familj', matches:p=>p.category==='family' || p.category==='other' || !['guest','service'].includes(p.category)},
+      {key:'guest', title:'Gäster', matches:p=>p.category==='guest'},
+      {key:'service', title:'Hantverkare', matches:p=>p.category==='service'},
+    ];
+    const groups = groupDefs.map(group => {
+      const members = profiles.filter(group.matches).sort((a,b)=>String(a.name||'').localeCompare(String(b.name||''),'sv',{sensitivity:'base'}));
+      const expanded = members.find(p => p.id === this.expandedProfileId);
+      return `<section class="people-group"><div class="group-heading"><h2>${group.title}</h2><span>${members.length}</span></div>
+        ${members.length ? `<div class="people-grid">${members.map(renderProfileTile).join('')}</div>${expanded ? renderExpandedProfile(expanded) : ''}` : '<p class="empty-group">Inga användare i den här gruppen.</p>'}
+      </section>`;
+    }).join('');
+    const diagnosticsRows = (d?.expiry_diagnostics || []).length
+      ? `<div class="diag-table-wrap"><table><thead><tr><th>Tid</th><th>Händelse</th><th>Plats</th><th>Orsak</th></tr></thead><tbody>${[...(d.expiry_diagnostics)].reverse().map(e=>`<tr><td>${escapeHtml(new Date(e.at).toLocaleString('sv-SE'))}</td><td>${escapeHtml(e.event)}</td><td>${escapeHtml(e.slot??'–')}</td><td>${escapeHtml(e.reason||'–')}</td></tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">Ingen diagnostik sparad ännu.</p>';
+    const lockState = d?.lock_state || 'Okänt';
+    this.shadowRoot.innerHTML = `<style>
+      :host{display:block;box-sizing:border-box;color:var(--primary-text-color,#17202b);background:var(--primary-background-color,#fff);min-height:100vh;font-family:var(--paper-font-body1_-_font-family,Arial,sans-serif)}
+      *{box-sizing:border-box}.wrap{max-width:980px;margin:0 auto;padding:22px 18px 72px}header{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;margin-bottom:20px}h1{font-size:27px;margin:0 0 4px;letter-spacing:-.02em}h2{font-size:19px;margin:0}h3{font-size:22px;margin:2px 0 4px}.muted,.fine{color:var(--secondary-text-color,#68727e);font-size:13px}.fine{line-height:1.55}.eyebrow{text-transform:uppercase;letter-spacing:.08em;font-size:11px;font-weight:700;color:var(--secondary-text-color,#68727e);margin:0}.header-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}.lock-summary{display:inline-flex;align-items:center;gap:7px;padding:8px 10px;border-radius:999px;background:var(--secondary-background-color,#f1f3f5);font-size:12px;white-space:nowrap}.lock-dot{width:8px;height:8px;border-radius:50%;background:#2d9b63}.lock-dot.unknown{background:#9aa3ad}
+      button{cursor:pointer;background:var(--secondary-background-color,#f1f3f5);border:1px solid var(--divider-color,#ccd3da);border-radius:10px;padding:9px 12px;color:var(--primary-text-color,#17202b);font:inherit;font-size:13px}button:hover{filter:brightness(.98)}button:disabled{opacity:.42;cursor:not-allowed}.primary{background:var(--primary-color,#1679c5);color:white;border-color:var(--primary-color,#1679c5)}.danger{color:#c33b3b}.compact{padding:6px 8px;font-size:12px}.alert,.system-alert{padding:12px 14px;border-radius:11px;background:var(--secondary-background-color,#f3f3f3);margin:10px 0;font-size:13px;line-height:1.5}.warning{font-size:13px;line-height:1.6;color:var(--secondary-text-color,#68727e)}
+      .people-shell{border:1px solid var(--divider-color,#d9dde2);background:var(--card-background-color,#fff);border-radius:18px;padding:18px}.people-shell-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:5px}.people-shell-head p{margin:4px 0 0}.people-group{padding:18px 0;border-top:1px solid var(--divider-color,#e2e5e8)}.people-group:first-of-type{border-top:0}.group-heading{display:flex;align-items:center;gap:7px;margin-bottom:12px}.group-heading span{font-size:12px;color:var(--secondary-text-color,#68727e);background:var(--secondary-background-color,#f1f3f5);padding:3px 7px;border-radius:999px}.empty-group{font-size:13px;color:var(--secondary-text-color,#68727e);margin:8px 0 0}
+      .people-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}.person-tile{border:0;background:transparent;padding:12px 7px;min-width:0;display:flex;flex-direction:column;align-items:center;text-align:center;border-radius:15px}.person-tile:hover,.person-tile[aria-expanded="true"]{background:var(--secondary-background-color,#f3f5f7);filter:none}.person-tile.status-inactive{opacity:.62}.avatar-wrap{position:relative;display:inline-block;margin-bottom:9px}.person-avatar{width:82px;height:82px;border-radius:50%;display:grid;place-items:center;overflow:hidden;background:var(--secondary-background-color,#e9edf1);font-size:28px;font-weight:700;border:2px solid var(--divider-color,#d9dde2)}.person-avatar img{width:100%;height:100%;object-fit:cover;display:block}.status-badge{position:absolute;right:1px;bottom:2px;width:23px;height:23px;border-radius:50%;display:grid;place-items:center;border:3px solid var(--card-background-color,#fff);font-size:11px;font-weight:900;color:#fff}.status-active{--status-color:#23885a}.status-attention{--status-color:#c27a16}.status-inactive{--status-color:#7f8994}.status-badge.status-active,.status-pill.status-active,.access-pill.status-active{background:#23885a}.status-badge.status-attention,.status-pill.status-attention,.access-pill.status-attention{background:#c27a16}.status-badge.status-inactive,.status-pill.status-inactive,.access-pill.status-inactive{background:#7f8994}.person-name{font-size:14px;font-weight:700;line-height:1.25;max-width:100%;overflow:hidden;text-overflow:ellipsis}.person-summary{font-size:11px;color:var(--secondary-text-color,#68727e);margin-top:3px;line-height:1.3}.status-text{font-size:11px;font-weight:700;margin-top:4px}.status-text.status-active{color:#23885a}.status-text.status-attention{color:#b66f11}.status-text.status-inactive{color:var(--secondary-text-color,#68727e)}
+      .profile-expanded{margin-top:14px;border:1px solid var(--divider-color,#d5dae0);border-radius:16px;padding:16px;background:var(--primary-background-color,#fff);animation:reveal .16s ease-out}@keyframes reveal{from{opacity:.35;transform:translateY(-4px)}to{opacity:1;transform:none}}.expanded-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:14px}.expanded-head-actions{display:flex;gap:8px;align-items:center}.expanded-summary{margin:0;color:var(--secondary-text-color,#68727e);font-size:13px}.status-pill,.access-pill{display:inline-flex;align-items:center;border-radius:999px;padding:5px 9px;color:#fff;font-size:11px;font-weight:700;white-space:nowrap}.lock-card{border:1px solid var(--divider-color,#d9dde2);border-radius:14px;padding:14px;background:var(--card-background-color,#fff)}.external-lock-card{margin-top:12px}.lock-card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.lock-card-head>div{display:flex;align-items:center;gap:8px}.lock-icon{font-size:20px}.access-facts{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}.access-facts>div{padding:11px;background:var(--secondary-background-color,#f4f6f7);border-radius:11px;min-width:0}.access-facts span,.access-facts small{display:block;color:var(--secondary-text-color,#68727e);font-size:11px}.access-facts strong{display:block;font-size:13px;margin:4px 0;overflow-wrap:anywhere}.good{color:#23885a}.quiet{color:var(--secondary-text-color,#68727e)}.inline-note{font-size:12px;color:var(--secondary-text-color,#68727e);line-height:1.5;margin:12px 0 0}.credential-list{margin-top:12px;padding-top:12px;border-top:1px solid var(--divider-color,#e2e5e8);font-size:13px}.credential-row{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px}.access-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:14px}.advanced,.profile-tech{margin-top:12px;border:1px solid var(--divider-color,#d9dde2);border-radius:10px;padding:9px 11px}.advanced summary,.profile-tech summary{cursor:pointer;font-size:12px;font-weight:600}.advanced button{margin:8px 6px 0 0}.profile-tech dl{margin:10px 0 0;display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.profile-tech dl div{background:var(--secondary-background-color,#f4f6f7);padding:8px;border-radius:8px}.profile-tech dt{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--secondary-text-color,#68727e)}.profile-tech dd{font-size:12px;margin:3px 0 0;overflow-wrap:anywhere}
+      .modal{max-width:560px;margin:12px 0;border:1px solid var(--divider-color,#d9dde2);background:var(--card-background-color,#fff);border-radius:16px;padding:20px}.modal h2{margin-bottom:15px}.modal label{display:block;font-size:13px;font-weight:600;margin:12px 0}.modal input,.modal select{width:100%;display:block;margin-top:6px;padding:12px;border:1px solid var(--divider-color,#ccd3da);border-radius:9px;background:var(--primary-background-color,#fff);color:var(--primary-text-color,#17202b);font:inherit}.actions{display:flex;gap:7px;flex-wrap:wrap;justify-content:flex-end;margin-top:20px}.dateparts{display:grid;grid-template-columns:2fr 1fr 1fr;gap:8px;border:1px solid var(--divider-color,#d9dde2);border-radius:10px;padding:12px;margin:12px 0}.dateparts legend{font-size:13px;font-weight:600}.dateparts label{margin:0}.dateparts button{grid-column:1/-1;justify-self:start}
+      .diagnostics{margin-top:18px;border:1px solid var(--divider-color,#d9dde2);border-radius:14px;background:var(--card-background-color,#fff);overflow:hidden}.diagnostics>summary{cursor:pointer;padding:15px 17px;font-weight:700;list-style:none;display:flex;align-items:center;justify-content:space-between}.diagnostics>summary::-webkit-details-marker{display:none}.diagnostics>summary::after{content:'›';font-size:24px;line-height:1;transform:rotate(90deg);transition:transform .15s}.diagnostics[open]>summary::after{transform:rotate(-90deg)}.diagnostic-body{border-top:1px solid var(--divider-color,#e2e5e8);padding:16px}.diag-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px}.diag-grid div{background:var(--secondary-background-color,#f4f6f7);border-radius:9px;padding:9px}.diag-grid span{display:block;font-size:10px;text-transform:uppercase;color:var(--secondary-text-color,#68727e)}.diag-grid strong{display:block;font-size:12px;margin-top:3px}.diag-table-wrap{overflow-x:auto}.diag-table-wrap table{width:100%;border-collapse:collapse;text-align:left;font-size:12px}.diag-table-wrap th,.diag-table-wrap td{padding:7px;border-bottom:1px solid var(--divider-color,#e2e5e8);white-space:nowrap}.pilot-note{font-size:12px;color:var(--secondary-text-color,#68727e);line-height:1.55;margin:14px 2px 0}
+      @media(max-width:650px){.wrap{padding:14px 10px 58px}header{align-items:center}h1{font-size:23px}.header-actions .lock-summary{display:none}.people-shell{padding:14px 10px}.people-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.person-tile{padding:10px 2px}.person-avatar{width:76px;height:76px}.profile-expanded{padding:12px}.expanded-head{align-items:center}.expanded-head-actions .status-pill{display:none}.access-facts{grid-template-columns:1fr}.access-actions button{flex:1 1 calc(50% - 7px)}.diag-grid{grid-template-columns:repeat(2,1fr)}.profile-tech dl{grid-template-columns:1fr}.dateparts{grid-template-columns:1fr 1fr}.dateparts label:first-of-type{grid-column:1/-1}}
+    </style><div class="wrap">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">Personcentrerad access · 0.11 beta</p></div><div class="header-actions"><span class="lock-summary"><span class="lock-dot ${d?.lock_state?'':'unknown'}"></span>${escapeHtml(d?.lock_name || 'Huvudentré')} · ${escapeHtml(lockState)}${d?.battery==null?'':` · ${escapeHtml(d.battery)} %`}</span><button data-act="refresh">Uppdatera</button></div></header>
+      ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}
+      ${expiry?`<section class="system-alert"><strong>Tidsstyrd engångsåterkallelse · ${escapeHtml(expiry.state)}</strong><p class="warning">Plats ${escapeHtml(expiry.slot)} · planerat slut ${escapeHtml(expiry.end)} (Stockholm). ${expiry.state==='armed'?'Koden fungerar tills sluttiden.':expiry.state==='submitted'?'Raderingskommando har försökts. Väntar på kvittens.':expiry.state==='confirmed'?'Radering kvitterad eller fysiskt verifierad.':expiry.state==='uncertain'?'Koden kan fortfarande fungera. Kontrollera vid dörren.':'Koden kan fortfarande fungera och måste återkallas manuellt.'}</p><div class="actions">${expiry.state==='uncertain'?'<button data-expiry-reconcile="yes">Verifierad: fungerar inte</button><button data-expiry-reconcile="no">Verifierad: fungerar</button>':''}${['armed','confirmed','failed_open'].includes(expiry.state)?'<button data-act="expiry-clear">'+(expiry.state==='armed'?'Avbryt automatisk radering':'Avsluta ärendet')+'</button>':''}</div></section>`:''}
+      ${blocked && !expiry?`<section class="system-alert"><strong>${uncertain?'PIN-operation med okänt utfall':'PIN-operation pågår'}</strong><p class="warning">${uncertain?'Kontrollera på plats att den förväntade PIN-ändringen lyckades eller inte lyckades. Skicka inte om kommandot.':'Väntar på kvittens från låset. Gör inga nya PIN-ändringar.'}</p>${uncertain?'<div class="actions"><button data-verify="yes">Verifierad: genomförd</button><button data-verify="no">Verifierad: ej genomförd</button></div>':''}</section>`:''}
+      ${d?.rfid_operation ? `<section class="system-alert"><strong>RFID-radering kräver fysisk kontroll</strong><p class="warning">Plats ${escapeHtml(d.rfid_operation.slot)} · ${escapeHtml(d.rfid_operation.state)}. Vänta minst två minuter och testa med öppen dörr.</p><div class="actions"><button data-rfid-resolve="yes">Verifierad: brickan fungerar inte</button><button data-rfid-resolve="no">Verifierad: brickan fungerar</button></div></section>`:''}
+      ${deleting?`<section class="system-alert"><strong>Användarborttagning väntar</strong><p class="warning">Radering av kodplats ${escapeHtml(deleting.slot)} har begärts. Användaren behålls tills låset har bekräftat eller operationen har verifierats fysiskt.</p><div class="actions"><button data-act="cancel-delete" ${blocked?'disabled':''}>Avbryt borttagningsbegäran</button></div></section>`:''}
+      ${this.dialog ? this.renderDialog() : `<section class="people-shell"><div class="people-shell-head"><div><h2>Användare</h2><p class="muted">Tryck på en person för att visa access och inställningar.</p></div><button class="primary" data-act="create">+ Lägg till</button></div>${groups}</section>`}
+      <details class="diagnostics" ${this.diagnosticsOpen ? 'open' : ''}><summary>Diagnostik och systeminformation</summary><div class="diagnostic-body"><div class="diag-grid"><div><span>Lås</span><strong>${escapeHtml(d?.lock_name || 'Huvudentré')}</strong></div><div><span>Modell</span><strong>${escapeHtml(d?.model || 'Okänd')}</strong></div><div><span>Batteri</span><strong>${d?.battery==null?'–':escapeHtml(d.battery)+' %'}</strong></div><div><span>LQI</span><strong>${d?.linkquality==null?'–':escapeHtml(d.linkquality)}</strong></div><div><span>Låsstatus</span><strong>${escapeHtml(lockState)}</strong></div><div><span>PIN-operation</span><strong>${escapeHtml(pin.state || 'Okänd')}</strong></div><div><span>Användare</span><strong>${profiles.length}</strong></div><div><span>Senaste RFID</span><strong>${d?.last_rfid_event ? `Plats ${escapeHtml(d.last_rfid_event.slot ?? 'okänd')}` : 'Ingen observerad'}</strong></div></div><div class="people-shell-head"><div><strong>Automatisk återkallelse</strong><p class="fine">Högst 40 händelser utan PIN-koder. MQTT-publicering är inte en bekräftad radering.</p></div><button data-act="refresh-diagnostics">Uppdatera</button></div>${diagnosticsRows}<p class="pilot-note"><strong>0.11 pilot:</strong> Scheman är policy/förhandsvisning. Endast en uttryckligen aktiverad datumperiod för gäst/hantverkare kan automatiskt radera en redan installerad PIN vid slutdatumet. Ingen automatisk aktivering. PIN-siffror visas eller sparas inte i panelen. RFID återkallas separat och kräver fysisk verifiering. Groventré visas endast som en extern, lokalt markerad accessrelation. Inga kommandon skickas till Groventré eller Nimly Connect.</p></div></details>
+    </div>`;
+    this.bindEvents();
+    const mode = this.shadowRoot.querySelector('#sched-mode');
+    mode?.addEventListener('change', () => {
+      const r=this.shadowRoot.querySelector('#sched-range');
+      const w=this.shadowRoot.querySelector('#sched-weekly');
+      if(r) r.style.display = mode.value==='range'?'block':'none';
+      if(w) w.style.display = mode.value==='weekly'?'block':'none';
+    });
+  }
+}
+if (!customElements.get('nimly-access-panel')) customElements.define('nimly-access-panel', NimlyAccessPanel);

@@ -1,0 +1,124 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Huvudentré test – endast läsning",
+        "description": "Huvudentré pilot. PIN-kommandon kräver separat manuell bekräftelse.",
+        "data": {
+          "base_topic": "Zigbee2MQTT MQTT base topic"
+        }
+      }
+    },
+    "error": {
+      "invalid_base": "Invalid base topic"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tillträdesprofiler – Huvudentré",
+        "description": "Profilhantering och explicit PIN-test endast på Huvudentré.",
+        "data": {
+          "operation": "Åtgärd"
+        }
+      },
+      "add": {
+        "title": "Lägg till tillträdesprofil",
+        "description": "Koppla en befintlig användarplats till en profil. Plats 3 är observerad vid tidigare upplåsningar. Verifiera att vald plats verkligen tillhör rätt person.",
+        "data": {
+          "name": "Profilnamn",
+          "slot": "Användarplats i Huvudentré (1–50)",
+          "category": "Typ av profil",
+          "person_entity_id": "Koppla till Home Assistant-person (valfritt)"
+        }
+      },
+      "edit": {
+        "title": "Välj profil att redigera",
+        "data": {
+          "profile_id": "Profil"
+        }
+      },
+      "edit_details": {
+        "title": "Redigera profilkoppling",
+        "description": "Ingen PIN ändras i låset.",
+        "data": {
+          "name": "Profilnamn",
+          "slot": "Användarplats",
+          "category": "Profiltyp",
+          "person_entity_id": "Home Assistant-person (valfritt)"
+        }
+      },
+      "remove": {
+        "title": "Välj profil att ta bort",
+        "data": {
+          "profile_id": "Profil"
+        }
+      },
+      "remove_confirm": {
+        "title": "Bekräfta borttagning",
+        "description": "Tar enbart bort kopplingen i Home Assistant. PIN-koden finns kvar i själva låset.",
+        "data": {
+          "confirm": "Ja, ta bort denna profilkoppling"
+        }
+      },
+      "pin_add": {
+        "title": "Test: programmera PIN på Huvudentré",
+        "description": "VARNING: Om kodplatsen används skrivs den över. Välj en plats du har kontrollerat. Skriv aldrig in din masterkod. PIN skickas via MQTT men lagras inte i integrationen. Kontrollera sedan sensorn PIN operation status och testa fysiskt med öppen dörr.",
+        "data": {
+          "slot": "PIN-plats (1-50)",
+          "pin": "PIN (4-8 siffror, får inte börja med 0)",
+          "confirm": "Jag godkänner att denna plats kan skrivas över"
+        }
+      },
+      "pin_delete": {
+        "title": "Test: radera PIN på Huvudentré",
+        "description": "Bara kodplatser som fått kvittens efter skapande med denna integration kan väljas. Verifiera borttagning fysiskt.",
+        "data": {
+          "slot": "Testplats",
+          "confirm": "Jag bekräftar att testkoden ska raderas"
+        }
+      },
+      "profile_pin_add": {
+        "title": "Profil: skapa eller byt PIN",
+        "description": "Välj profil. Koden skickas till profilens plats i Huvudentré. OBS: Kan skriva över en befintlig kod. PIN lagras inte av integrationen. Bekräfta operationen i statussensorn och testa vid öppen dörr.",
+        "data": {
+          "profile_id": "Tillträdesprofil / PIN-plats",
+          "pin": "Ny PIN (4–8 siffror, utan inledande nolla)",
+          "confirm": "Jag har verifierat kodplatsen och godkänner att koden kan skrivas över"
+        }
+      },
+      "profile_pin_delete": {
+        "title": "Profil: återkalla PIN",
+        "description": "Endast PIN-platser som fått en matchande kvittens när de programmerades via profilflödet får raderas här. En timeout betyder inte att PIN verkligen raderats. Verifiera alltid med öppen dörr.",
+        "data": {
+          "profile_id": "Tillträdesprofil",
+          "confirm": "Jag vill återkalla den valda profilens kod"
+        }
+      }
+    },
+    "error": {
+      "slot_taken": "Användarplatsen är redan kopplad till en profil.",
+      "empty_name": "Ange ett namn.",
+      "confirmation_required": "Bekräfta åtgärden.",
+      "not_ready": "Integrationen är inte redo.",
+      "unsupported": "NimlyCodePRO eller PIN-gränssnitt kan inte verifieras.",
+      "invalid_slot": "Ogiltig kodplats.",
+      "invalid_pin": "Ange enbart siffror med rätt längd och utan inledande nolla.",
+      "busy": "Ett PIN-kommando inväntar fortfarande svar.",
+      "not_test_slot": "Platsen har inte skapats som testplats.",
+      "publish_failed": "MQTT-publiceringen misslyckades.",
+      "managed_slot_cannot_move": "Återkalla profilens hanterade PIN innan du byter kodplats.",
+      "profile_mismatch": "Profilen eller dess kodplats har ändrats.",
+      "different_profile_owns_slot": "Kodplatsen tillhör redan en annan hanterad profil.",
+      "not_managed_profile": "Ingen bekräftad PIN finns för den profilen."
+    },
+    "abort": {
+      "no_profiles": "Det finns inga profiler.",
+      "cancelled": "Ingen ändring gjordes.",
+      "pin_submitted": "Kommandot skickades. Detta betyder inte att koden är sparad eller raderad! Kontrollera status-sensorn och testa fysiskt.",
+      "no_test_slots": "Inga testplatser med tidigare kvittens finns.",
+      "no_managed_profiles": "Det finns inga verifierat hanterade profilkoder att återkalla.",
+      "revoke_pin_before_removing_profile": "Återkalla den hanterade PIN-koden innan du tar bort profilen."
+    }
+  }
+}
