@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from uuid import uuid4
 from time import time
+import re
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN, TARGET_LOCK, EXTERNAL_LOCKS
+from .events import HISTORY_LIMIT
 from .pin_ops import get_runtime, submit, resolve_uncertain
 from .slot_allocator import allocate_slot, SLOT_RANGES
 from .profiles import managed_status
@@ -16,7 +18,8 @@ from .pin_inventory import pin_inventory_state, put_empty_note
 from .schedules import validate_schedule, preview
 from .expiry import arm_check, is_locked
 from .diagnostics import record
-from .rfid_ops import credentials, active_for_profile, link as link_rfid, revoke as revoke_rfid, resolve as resolve_rfid
+from . import enrollment
+from .rfid_ops import credentials, link as link_rfid, revoke as revoke_rfid, resolve as resolve_rfid
 
 
 def _entry(hass):
@@ -43,6 +46,9 @@ def _status(hass, entry):
     telemetry = lock.get("telemetry", {})
     return {
         "lock_name": TARGET_LOCK,
+        "entry_id": entry.entry_id,
+        "unlock_history": runtime["unlock_history"] if runtime else None,
+        "history_limit": HISTORY_LIMIT,
         "locks": [
             {
                 "id": "huvudentre",
@@ -70,7 +76,7 @@ def _status(hass, entry):
         "profile_delete_intent": entry.options.get("profile_delete_intent"),
         "expiry_diagnostics": entry.options.get("expiry_diagnostics", []),
         "slot_ranges": {category: [min(slots), max(slots)] for category, slots in SLOT_RANGES.items()},
-        "profiles": [{**p, "external_access": _external_access(entry, p["id"]), "rfid_tags": [dict(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]], "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
+        "profiles": [{**p, "external_access": _external_access(entry, p["id"]), "fingerprints": [r for r in enrollment.held(entry.options, "fingerprintsensor") if r["profile_id"] == p["id"]], "rfid_tags": [dict(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]], "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
                       "schedule_preview": preview(entry.options.get("schedules", {}).get(p["id"])),
                       "pin_status": managed_status(entry.options, p),
                       "pin_inventory_state": pin_inventory_state(entry.options, p),
@@ -154,6 +160,7 @@ def ws_profile_save(hass, connection, msg):
         connection.send_error(msg["id"], "slot_taken", "Slot reserved by another profile")
         return
     updated = {
+        **(old or {}),
         "id": profile_id or uuid4().hex,
         "name": name,
         "slot": slot,
@@ -163,6 +170,34 @@ def ws_profile_save(hass, connection, msg):
     new_profiles = [updated if p["id"] == profile_id else p for p in profiles] if old else [*profiles, updated]
     hass.config_entries.async_update_entry(entry, options={**entry.options, "profiles": new_profiles})
     connection.send_result(msg["id"], {"profile_id": updated["id"], "slot": slot})
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/unlock_notifications",
+    vol.Required("profile_id"): str,
+    vol.Required("target"): str,
+})
+def ws_unlock_notifications(hass, connection, msg):
+    entry = _entry(hass)
+    profiles = _profiles(entry) if entry else []
+    profile = next((p for p in profiles if p["id"] == msg["profile_id"]), None)
+    if profile is None:
+        connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
+        return
+    target = msg["target"]
+    if target and (
+        (target != "persistent_notification.create" and not re.fullmatch(r"notify\.mobile_app_[a-z0-9_]+", target))
+        or not hass.services.has_service(*target.split(".", 1))
+    ):
+        connection.send_error(msg["id"], "invalid_target", "Notismottagaren är inte tillgänglig i Home Assistant.")
+        return
+    updated = {**profile, "unlock_notify_target": target}
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "profiles": [
+        updated if p["id"] == profile["id"] else p for p in profiles
+    ]})
+    connection.send_result(msg["id"])
 
 
 
@@ -221,8 +256,8 @@ async def ws_profile_delete(hass, connection, msg):
     if entry.options.get("profile_delete_intent"):
         connection.send_error(msg["id"], "deletion_pending", "Finish previous profile deletion")
         return
-    if entry.options.get("rfid_operation") or active_for_profile(entry.options, profile["id"]):
-        connection.send_error(msg["id"], "rfid_still_linked", "Revoke and physically verify all RFID tags before deleting this profile")
+    if entry.options.get("rfid_operation") or enrollment.profile_has_credentials(entry.options, profile["id"]):
+        connection.send_error(msg["id"], "rfid_still_linked", "Slutför eller avsluta personens brickor och fingeravtryck före borttagning.")
         return
     if entry.options.get("expiry_job"):
         connection.send_error(msg["id"], "expiry_close_first", "Finish/close expiry before deleting profiles")
@@ -481,6 +516,63 @@ def ws_expiry_reconcile(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/enroll",
+    vol.Required("method"): vol.In(list(enrollment.REGISTER)),
+    vol.Required("profile_id"): str,
+    vol.Required("label"): vol.All(str, str.strip, vol.Length(min=1, max=60)),
+})
+def ws_enroll(hass, connection, msg):
+    entry = _entry(hass)
+    profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None) if entry else None
+    if not profile:
+        connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
+        return
+    runtime = get_runtime(hass, entry) or {}
+    metadata = runtime.get(TARGET_LOCK, {}).get("metadata", {})
+    if metadata.get("model_id") != "NimlyCodePRO" or not metadata.get("supported"):
+        connection.send_error(msg["id"], "unsupported_lock", "Dörrguiden kräver en identifierad Code Pro.")
+        return
+    if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
+        connection.send_error(msg["id"], "operation_active", "Slutför pågående borttagning först.")
+        return
+    try:
+        options, row = enrollment.reserve(entry.options, msg["method"], profile, msg["label"])
+    except ValueError as exc:
+        connection.send_error(msg["id"], "no_free_slot", str(exc))
+        return
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"], row)
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/enrollment_change",
+    vol.Required("method"): vol.In(list(enrollment.REGISTER)),
+    vol.Required("credential_id"): str,
+    vol.Required("operation"): vol.In(["ready", "release", "occupied"]),
+    vol.Optional("confirm_slot_empty"): vol.Equal(True),
+})
+def ws_enrollment_change(hass, connection, msg):
+    entry = _entry(hass)
+    if not entry or entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
+        connection.send_error(msg["id"], "unavailable", "Accessregistret är upptaget.")
+        return
+    if msg["operation"] == "release" and not msg.get("confirm_slot_empty"):
+        connection.send_error(msg["id"], "confirmation_required", "Bekräfta att platsen är tom på låset.")
+        return
+    try:
+        options, row = enrollment.change(entry.options, msg["method"], msg["credential_id"], msg["operation"])
+    except ValueError as exc:
+        connection.send_error(msg["id"], "invalid_operation", str(exc))
+        return
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"], row)
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
     vol.Required("type"): "nimly_access_manager/rfid_link",
     vol.Required("profile_id"): str,
     vol.Required("slot"): vol.All(vol.Coerce(int), vol.Range(min=1, max=999)),
@@ -580,5 +672,6 @@ def ws_external_access_set(hass, connection, msg):
 
 
 def register(hass: HomeAssistant):
-    for command in (ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
+    websocket_api.async_register_command(hass, ws_unlock_notifications)
+    for command in (ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
         websocket_api.async_register_command(hass, command)

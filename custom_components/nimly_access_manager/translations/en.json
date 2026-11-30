@@ -118,6 +118,7 @@
       "pin_submitted": "Kommandot skickades. Detta betyder inte att koden är sparad eller raderad! Kontrollera status-sensorn och testa fysiskt.",
       "no_test_slots": "Inga testplatser med tidigare kvittens finns.",
       "no_managed_profiles": "Det finns inga verifierat hanterade profilkoder att återkalla.",
+      "physical_access_remaining": "Finish removing this person’s tags and fingerprints in Nimly Access first.",
       "revoke_pin_before_removing_profile": "Återkalla den hanterade PIN-koden innan du tar bort profilen."
     }
   }

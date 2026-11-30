@@ -7,6 +7,13 @@ from __future__ import annotations
 
 VALID_ACTIONS = {"lock", "unlock"}
 VALID_METHODS = {"keypad", "rfid", "fingerprintsensor", "unattributed", "zigbee", "self", "unknown"}
+HISTORY_LIMIT = 200
+
+
+def append_unlock(history: list, event: dict, at: str) -> list:
+    """Keep a snapshot of the identity at the time of each observed unlock."""
+    row = {key: event.get(key) for key in ("lock_id", "method", "user_slot", "profile_id", "profile_name")}
+    return [{"at": at, **row}, *history[:HISTORY_LIMIT - 1]]
 
 
 def normalized_event(safe: dict) -> dict | None:

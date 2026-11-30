@@ -9,6 +9,7 @@ from homeassistant.helpers import selector
 from .const import DEFAULT_BASE_TOPIC, DOMAIN, TARGET_LOCK
 from .pin_ops import get_runtime, submit
 from .profiles import managed_status
+from .enrollment import profile_has_credentials
 from .slot_allocator import allocate_slot
 
 
@@ -154,6 +155,8 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
             if not user_input["confirm"]:
                 return self.async_abort(reason="cancelled")
             profile = next(p for p in self._profiles() if p["id"] == self._selected)
+            if profile_has_credentials(self.config_entry.options, profile["id"]):
+                return self.async_abort(reason="physical_access_remaining")
             if str(profile["slot"]) in self.config_entry.options.get("managed_slots", {}):
                 return self.async_abort(reason="revoke_pin_before_removing_profile")
             return self._store([p for p in self._profiles() if p["id"] != self._selected])

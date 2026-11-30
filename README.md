@@ -26,4 +26,45 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **0.11.0b1**
+Current packaged version: **1.0.0b1**
+
+## Unlock history and notifications
+
+Open **Nimly Access → Händelselogg** to see the last 200 observed unlocks of Huvudentré.
+Each row shows the reception time in Home Assistant's time zone, the profile name at
+that time, the method and the reported user slot. Use the person filter to see one
+user's unlocks. History starts at installation of this version and survives restarts.
+Unmatched slots and remote unlocks appear under **Okänd användare**. A PIN slot
+requires a confirmed owner. An RFID or fingerprint slot requires a matching
+credential for that method, including previously linked RFID credentials.
+
+Open a profile and select **Ändra notis**. Choose a Home Assistant notification
+or a mobile device registered with the Companion App. On the first opt-in, the
+panel uses Home Assistant's automation editor API to install **Nimly Access –
+notis vid upplåsning**. The shared automation uses the recipient configured for the
+profile at unlock time. Select **Avstängd** to stop notifications for that profile.
+If the automation is disabled in Home Assistant, enable it under **Inställningar →
+Automationer och scener**. Notification delivery requires Home Assistant to
+receive the unlock while the automation and chosen destination are available.
+
+## Offline RFID capture analysis
+
+`scripts/analyze_zshark.py` reads classic PCAP files containing ZSHARK's ZEP v2
+traffic on UDP port 17754. It needs only Python's standard library and never
+connects to a gateway or lock. For example:
+
+```sh
+python3 scripts/analyze_zshark.py idle.pcap scan.pcap --output comparison.json
+```
+
+Defaults are channel 26, gateway short address `0x0000`, lock short address
+`0x4dc7`, and a one-second gap between temporal groups. Override them with
+`--channel`, `--gateway`, `--lock`, and `--burst-gap`. The JSON output includes
+timestamps, MAC/NWK headers, security counters, protected bytes, duplicate
+observations, and per-capture counts of visible packet shapes. Existing output
+files are never overwritten. Unsupported or malformed packets are reported.
+
+Protected payload lengths include the authentication tag. Neither matching
+lengths nor a shape unique to a scan capture identifies a Zigbee command. This
+tool does not decrypt packets or implement RFID enrollment. Keep captures and
+generated reports local; they can contain device identifiers and access events.

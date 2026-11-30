@@ -17,10 +17,6 @@ def credentials(options):
     return list(options.get("rfid_credentials", []))
 
 
-def active_for_profile(options, profile_id):
-    return [r for r in credentials(options) if r.get("profile_id") == profile_id and r.get("state") != "revoked"]
-
-
 def link(options, profile_id, slot, label):
     if type(slot) is not int or not 1 <= slot <= MAX_RFID_SLOT:
         return None, "invalid_slot"
@@ -35,6 +31,8 @@ def can_revoke(hass, entry, runtime, credential_id):
     item = next((r for r in credentials(entry.options) if r["id"] == credential_id), None)
     if item is None or item["state"] == "revoked":
         return None, "not_found"
+    if item["state"] not in {"verified", "linked_unverified"}:
+        return None, "registration_incomplete"
     if entry.options.get("rfid_operation"):
         return None, "rfid_unresolved"
     if not runtime or runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold"):
@@ -56,7 +54,8 @@ async def revoke(hass, entry, runtime, credential_id):
                  "started_at": time(), "state": "dispatching"}
     hass.config_entries.async_update_entry(entry, options={**entry.options, "rfid_operation": operation})
     base = entry.data.get("base_topic", "zigbee2mqtt").strip("/")
-    topic = f"{base}/0xf4ce36b3c11171c4/11/set"
+    # Address the same lock whose metadata was checked above, on its Door Lock endpoint.
+    topic = f"{base}/{TARGET_LOCK}/11/set"
     payload = json.dumps({"command": {"cluster": "closuresDoorLock", "command": "clearRfidCode",
                                      "payload": {"userid": item["slot"]}}})
     try:
@@ -89,4 +88,9 @@ def resolve(options, success, now=None):
         creds = [{**r, "state": "revoked", "verified_at": time()} if r["id"] == op["credential_id"] else r for r in creds]
     updated = {**options, "rfid_credentials": creds}
     updated.pop("rfid_operation", None)
+    if success:
+        other = dict(updated.get("other_credential_slots", {}))
+        if op["slot"] in other.get("rfid", []):
+            other["rfid"] = [slot for slot in other["rfid"] if slot != op["slot"]]
+            updated["other_credential_slots"] = other
     return updated, None

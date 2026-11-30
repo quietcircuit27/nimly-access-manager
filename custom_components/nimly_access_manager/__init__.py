@@ -14,10 +14,12 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, SIGNAL_UPDATE, TARGET_LOCK
 from .safe_data import filter_devices, filter_state
-from .events import normalized_event
+from .events import HISTORY_LIMIT, append_unlock, normalized_event
+from .enrollment import observe_unlock
 from .profiles import with_identity
 from .pin_ops import acknowledge
 from .profile_cleanup import finish_profile_removal
@@ -26,6 +28,10 @@ from .websocket_api import register as register_websocket
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor"]
+
+
+def _history_store(hass, entry):
+    return Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.unlocks", private=True, atomic_writes=True)
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register admin API and panel once, also across entry reloads."""
@@ -43,7 +49,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=0.11.0b1",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b1",
         require_admin=True,
     )
     return True
@@ -58,6 +64,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     interrupted = dict(entry.options.get("pin_inflight") or {})
     state = {name: {"telemetry": {}, "metadata": {}}, "pending": None, "blocked_operation": interrupted or None, "pin_status": ({"state": "uncertain_after_restart", "slot": interrupted.get("slot"), "kind": interrupted.get("kind")} if interrupted else {"state": "idle", "slot": None, "kind": None}), "test_slots": set(entry.options.get("test_slots", [])), "last_rfid_event": None}
     last_event = None  # (action, method, user_slot, monotonic time)
+    store = _history_store(hass, entry)
+    state["history_store"] = store
+    state["unlock_history"] = (await store.async_load() or [])[:HISTORY_LIMIT]
     job = dict(entry.options.get("expiry_job") or {})
     if job.get("state") == "submitted":
         # A crash may have happened before/after MQTT publish: never resend blindly.
@@ -89,6 +98,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     @callback
     def receive_state(msg) -> None:
         nonlocal last_event
+        if state.get("unloading"):
+            return
         try:
             safe = filter_state(json.loads(msg.payload))
         except (ValueError, TypeError):
@@ -143,7 +154,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Read-only observation of a tag unlock; not a tag UID, no identity assumption.
             state["last_rfid_event"] = {"slot": event["user_slot"], "at": datetime.now(timezone.utc).isoformat()}
             async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
-        hass.bus.async_fire("nimly_access_event", with_identity(event, entry.options))
+        updated = observe_unlock(entry.options, event)
+        if updated is not None:
+            hass.config_entries.async_update_entry(entry, options=updated)
+        event = with_identity(event, entry.options)
+        if event["action"] == "unlock":
+            at = datetime.now(timezone.utc).isoformat()
+            history = append_unlock(state["unlock_history"], event, at)
+            state["unlock_history"] = history
+            store.async_delay_save(lambda: history, 0)
+            event.update(at=at, entry_id=entry.entry_id)
+        hass.bus.async_fire("nimly_access_event", event)
 
 
     callbacks = [
@@ -215,6 +236,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if ok:
-        await entry.async_unload()
-        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        state = hass.data[DOMAIN].pop(entry.entry_id)
+        state["unloading"] = True
+        await state["history_store"].async_save(state["unlock_history"])
     return ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await _history_store(hass, entry).async_remove()

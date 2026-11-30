@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 
+from .enrollment import REGISTER, profile_has_credentials
+
+
 def finish_profile_removal(options: dict, profile_id: str, slot: int) -> dict:
     """Remove profile data only for a matching durable delete intent.
 
@@ -13,13 +16,13 @@ def finish_profile_removal(options: dict, profile_id: str, slot: int) -> dict:
         return dict(options)
     if not any(p.get("id") == profile_id and p.get("slot") == slot for p in options.get("profiles", [])):
         return dict(options)
-    if any(r.get("profile_id") == profile_id and r.get("state") != "revoked"
-           for r in options.get("rfid_credentials", [])):
+    if profile_has_credentials(options, profile_id):
         return dict(options)
     new = dict(options)
     new["profiles"] = [p for p in options.get("profiles", []) if p.get("id") != profile_id]
-    new["rfid_credentials"] = [r for r in options.get("rfid_credentials", [])
-                               if r.get("profile_id") != profile_id]
+    for key in REGISTER.values():
+        if key in options:
+            new[key] = [r for r in options[key] if r["profile_id"] != profile_id]
     schedules = dict(options.get("schedules", {}))
     schedules.pop(profile_id, None)
     new["schedules"] = schedules
