@@ -105,6 +105,7 @@ class NimlyAccessPanel extends HTMLElement {
     this.expandedProfileId = null;
     this.diagnosticsOpen = false;
     this.historyOpen = false;
+    this.openProfileSections = new Set();
     this.selectedEntryId = null;
     this.requestId = 0;
     this.historyPerson = '';
@@ -588,11 +589,15 @@ class NimlyAccessPanel extends HTMLElement {
   }
   render() {
     // Preserve native <details> state before replacing the shadow DOM.
-    // Without this, the diagnostics section collapses on every background refresh.
     const existingHistory = this.shadowRoot?.querySelector('[data-history]');
     if (existingHistory) this.historyOpen = existingHistory.open;
     const existingDiagnostics = this.shadowRoot?.querySelector('[data-diagnostics]');
     if (existingDiagnostics) this.diagnosticsOpen = existingDiagnostics.open;
+    for (const section of this.shadowRoot.querySelectorAll('details[data-profile-section]')) {
+      const key = section.dataset.profileSection;
+      if (section.open) this.openProfileSections.add(key);
+      else this.openProfileSections.delete(key);
+    }
 
     const d = this.data;
     const profiles = d?.profiles || [];
@@ -658,6 +663,10 @@ class NimlyAccessPanel extends HTMLElement {
       </button>`;
     };
     const renderExpandedProfile = (p) => {
+      const sectionAttributes = name => {
+        const key = `${d.entry_id}/${p.id}/${name}`;
+        return `data-profile-section="${escapeHtml(key)}"${this.openProfileSections.has(key) ? ' open' : ''}`;
+      };
       const status = profileStatus(p);
       const rows = physicalRows(p);
       const target = p.unlock_notify_target;
@@ -697,9 +706,9 @@ class NimlyAccessPanel extends HTMLElement {
             ${p.schedule?.mode === 'range' && expiry?.profile_id!==p.id ? `<button ${p.expiry_eligibility || blocked || expiry ? 'disabled' : `class="primary" data-expiry-arm="${escapeHtml(p.id)}"`}>Aktivera automatisk sluttid</button>` : ''}
           </div>
           <div class="credential-row"><span>Notis vid upplåsning · ${escapeHtml(alertStatus)}</span><button data-notifications="${escapeHtml(p.id)}">Ändra notis</button></div>
-          <details class="advanced"><summary>Befintlig bricka</summary>
+          <details class="advanced" ${sectionAttributes('existing-rfid')}><summary>Befintlig bricka</summary>
             <button data-rfid-link="${escapeHtml(p.id)}">Koppla tidigare registrerad RFID-plats</button></details>
-          ${!p.managed ? `<details class="advanced"><summary>Avancerat – äldre PIN</summary><p class="fine">Låset kan innehålla en tidigare programmerad PIN. En tom-markering är endast en lokal anteckning.</p><button class="danger" ${blocked?'disabled':''} data-pin="${escapeHtml(p.id)}" data-op="delete">Återkalla äldre PIN på plats ${escapeHtml(p.slot)}</button><button ${blocked?'disabled':''} data-mark-empty="${escapeHtml(p.id)}">Markera PIN-plats som tom</button></details>` : ''}
+          ${!p.managed ? `<details class="advanced" ${sectionAttributes('legacy-pin')}><summary>Avancerat – äldre PIN</summary><p class="fine">Låset kan innehålla en tidigare programmerad PIN. En tom-markering är endast en lokal anteckning.</p><button class="danger" ${blocked?'disabled':''} data-pin="${escapeHtml(p.id)}" data-op="delete">Återkalla äldre PIN på plats ${escapeHtml(p.slot)}</button><button ${blocked?'disabled':''} data-mark-empty="${escapeHtml(p.id)}">Markera PIN-plats som tom</button></details>` : ''}
         </div>
         ${(d?.locks || []).filter(lock => lock.management === 'external').map(lock => {
           const marked = (p.external_access || []).includes(lock.id);
@@ -714,7 +723,7 @@ class NimlyAccessPanel extends HTMLElement {
             <div class="access-actions"><button data-external-access="${escapeHtml(lock.id)}" data-profile-id="${escapeHtml(p.id)}" data-has-access="${marked?'false':'true'}">${marked?'Ta bort accessmarkering':'Markera att access finns'}</button></div>
           </div>`;
         }).join('')}
-        <details class="profile-tech"><summary>Tekniska detaljer</summary><dl><div><dt>PIN-plats</dt><dd>${escapeHtml(p.slot)}</dd></div><div><dt>HA Person</dt><dd>${escapeHtml(p.person_entity_id || 'Ingen koppling')}</dd></div><div><dt>PIN-register</dt><dd>${escapeHtml(p.pin_inventory_state || 'unknown')}</dd></div><div><dt>Schemafönster</dt><dd>${escapeHtml(p.schedule_preview?.window || 'not_configured')}</dd></div></dl></details>
+        <details class="profile-tech" ${sectionAttributes('technical')}><summary>Tekniska detaljer</summary><dl><div><dt>PIN-plats</dt><dd>${escapeHtml(p.slot)}</dd></div><div><dt>HA Person</dt><dd>${escapeHtml(p.person_entity_id || 'Ingen koppling')}</dd></div><div><dt>PIN-register</dt><dd>${escapeHtml(p.pin_inventory_state || 'unknown')}</dd></div><div><dt>Schemafönster</dt><dd>${escapeHtml(p.schedule_preview?.window || 'not_configured')}</dd></div></dl></details>
       </section>`;
     };
     // Legacy 'other' is displayed as Familj without altering stored credentials.

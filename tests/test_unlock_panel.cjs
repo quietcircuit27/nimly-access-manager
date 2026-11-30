@@ -93,7 +93,7 @@ test('history filter preserves historical identities, escapes names and renders 
 
 test('history stays collapsed or expanded when the panel refreshes', () => {
   const {panel} = setup();
-  const root = {innerHTML:'', querySelector:() => null};
+  const root = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
   panel.shadowRoot = root;
   panel.bindEvents = () => {};
   const render = Panel.prototype.render.bind(panel);
@@ -105,6 +105,46 @@ test('history stays collapsed or expanded when the panel refreshes', () => {
   root.querySelector = selector => selector === '[data-history]' ? {open:false} : null;
   render();
   assert.match(root.innerHTML, /data-history\s*><summary>Händelselogg/);
+});
+
+test('profile sections keep independent open states across refreshes, profiles and locks', async () => {
+  const {panel} = setup();
+  const profiles = [{id:'a', name:'Anna', slot:3}, {id:'b', name:'Bo', slot:4}];
+  const status = {...panel.data, profiles};
+  panel._hass.callWS = async msg => ({...status, entry_id:msg.entry_id});
+  panel.render = Panel.prototype.render;
+  panel.refresh = Panel.prototype.refresh;
+  panel.bindEvents = () => {};
+  const sections = new Map();
+  panel.shadowRoot = {
+    querySelector:() => null,
+    querySelectorAll:() => [...sections.values()].filter(el => el.dataset.profileSection),
+    set innerHTML(html) {
+      sections.clear();
+      for (const [, attrs, title] of html.matchAll(/<details\b([^>]*)><summary>([^<]+)<\/summary>/g)) {
+        const key = attrs.match(/data-profile-section="([^"]+)"/)?.[1];
+        sections.set(title, {open:/\sopen\b/.test(attrs), dataset:{profileSection:key}});
+      }
+    }
+  };
+  const titles = ['Befintlig bricka', 'Tekniska detaljer', 'Avancerat – äldre PIN'];
+  const openStates = () => titles.map(title => sections.get(title).open);
+  await panel.selectLock('house');
+  panel.toggleProfile('a');
+  assert.deepEqual(openStates(), [false, false, false]);
+  for (const title of titles) sections.get(title).open = true;
+  await panel.refresh();
+  assert.deepEqual(openStates(), [true, true, true]);
+  sections.get('Befintlig bricka').open = false;
+  await panel.refresh();
+  assert.deepEqual(openStates(), [false, true, true]);
+  panel.toggleProfile('b');
+  assert.deepEqual(openStates(), [false, false, false]);
+  panel.toggleProfile('a');
+  assert.deepEqual(openStates(), [false, true, true]);
+  await panel.selectLock('garage');
+  panel.toggleProfile('a');
+  assert.deepEqual(openStates(), [false, false, false]);
 });
 
 test('adding a discovered lock opens its entry and ignores an older pending status', async () => {

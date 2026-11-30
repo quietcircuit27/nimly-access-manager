@@ -76,7 +76,7 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input=None):
         if self.config_entry.data.get("discovery_only"):
             return self.async_abort(reason="select_lock_in_panel")
-        actions = {"add": "Lägg till profil", "pin_add": "Test: programmera PIN", "pin_delete": "Test: radera PIN"}
+        actions = {"add": "Lägg till profil", "pin_add": "Programmera PIN på vald plats", "pin_delete": "Radera PIN på vald plats"}
         if self._profiles():
             actions.update({"profile_pin_add": "Profil: skapa eller byt PIN", "profile_pin_delete": "Profil: återkalla PIN"})
         if self._profiles():
@@ -224,7 +224,7 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="pin_delete", errors=errors,
             data_schema=vol.Schema({
-                vol.Required("slot"): vol.In({str(v): f"Testplats {v}" for v in slots}),
+                vol.Required("slot"): vol.In({str(v): f"Plats {v}" for v in slots}),
                 vol.Required("confirm", default=False): bool,
             }),
         )

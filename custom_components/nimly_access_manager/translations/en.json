@@ -66,7 +66,7 @@
         }
       },
       "pin_add": {
-        "title": "Test programming a PIN on the selected lock",
+        "title": "Set a PIN for the selected slot",
         "description": "VARNING: Om kodplatsen används skrivs den över. Välj en plats du har kontrollerat. Skriv aldrig in din masterkod. PIN skickas via MQTT men lagras inte i integrationen. Kontrollera sedan sensorn PIN operation status och testa fysiskt med öppen dörr.",
         "data": {
           "slot": "PIN-plats (1-50)",
@@ -75,11 +75,11 @@
         }
       },
       "pin_delete": {
-        "title": "Test clearing a PIN on the selected lock",
+        "title": "Clear the PIN for the selected slot",
         "description": "Bara kodplatser som fått kvittens efter skapande med denna integration kan väljas. Verifiera borttagning fysiskt.",
         "data": {
-          "slot": "Testplats",
-          "confirm": "Jag bekräftar att testkoden ska raderas"
+          "slot": "PIN slot",
+          "confirm": "I want to clear the PIN for the selected slot"
         }
       },
       "profile_pin_add": {
@@ -109,7 +109,7 @@
       "invalid_slot": "Ogiltig kodplats.",
       "invalid_pin": "Ange enbart siffror med rätt längd och utan inledande nolla.",
       "busy": "Ett PIN-kommando inväntar fortfarande svar.",
-      "not_test_slot": "Platsen har inte skapats som testplats.",
+      "not_test_slot": "The lock has not confirmed the PIN for the selected slot.",
       "publish_failed": "MQTT-publiceringen misslyckades.",
       "managed_slot_cannot_move": "Återkalla profilens hanterade PIN innan du byter kodplats.",
       "profile_mismatch": "Profilen eller dess kodplats har ändrats.",
@@ -120,7 +120,7 @@
       "no_profiles": "Det finns inga profiler.",
       "cancelled": "Ingen ändring gjordes.",
       "pin_submitted": "Kommandot skickades. Detta betyder inte att koden är sparad eller raderad! Kontrollera status-sensorn och testa fysiskt.",
-      "no_test_slots": "Inga testplatser med tidigare kvittens finns.",
+      "no_test_slots": "There are no confirmed PINs available to clear here.",
       "no_managed_profiles": "Det finns inga verifierat hanterade profilkoder att återkalla.",
       "physical_access_remaining": "Finish removing this person’s tags and fingerprints in Nimly Access first.",
       "revoke_pin_before_removing_profile": "Återkalla den hanterade PIN-koden innan du tar bort profilen.",
