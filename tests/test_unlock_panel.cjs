@@ -319,15 +319,15 @@ test('create a tag for the person, then guide each door under the same tag', asy
   front.profiles = [{...owner, slot:31, rfid_tags:[{...row, id:'other', slot:100, state:'verified'}]}];
   const html = render();
   assert.equal((html.match(/<strong>Grön &lt;ring&gt;<\/strong>/g) || []).length, 1);
-  assert.match(html, /Fast RFID-plats 031/);
-  assert.match(html, /Verifierad · Äldre plats/);
-  assert.match(html, /Huvudentré<\/td><td>100<\/td>\s*<td>Verifierad/);
+  assert.match(html, /Vid ny registrering används plats 031/);
+  assert.match(html, /Huvudentré<\/td><td>100<\/td>\s*<td>Verifierad med provupplåsning/);
+  assert.match(html, /data-guide="other"[^>]*>Visa guide för platsbyte/);
   assert.doesNotMatch(html, /data-tag-door=|<ring>/);
   panel.data = front;
   const legacy = front.profiles[0].rfid_tags[0];
   legacy.state = 'reserved';
   panel.dialog = {type:'doorGuide', profileId:'b', method:'rfid', row:legacy};
-  assert.match(panel.renderDialog(), /Äldre registrering på plats 100/);
+  assert.match(panel.renderDialog(), /Appen har sparat plats 100 för den här dörren/);
   assert.doesNotMatch(panel.renderDialog(), /data-enrollment-change="ready"/);
   panel.data = back;
   row.state = 'slot_occupied';
@@ -336,4 +336,37 @@ test('create a tag for the person, then guide each door under the same tag', asy
   assert.match(conflict, /RFID-plats 031 är upptagen på Groventré/);
   assert.match(conflict, /data-enrollment-change="resume"/);
   assert.doesNotMatch(conflict, /data-enrollment-change="ready"|data-rfid-revoke/);
+});
+
+test('an unverified link on an older slot explains both numbers and blocks only that tag', () => {
+  const {panel} = setup();
+  const tag = {id:'green', label:'nyckelbricka grön'};
+  const owner = {id:'a', name:'Anna', user_id:3, category:'family', tags:[tag]};
+  const link = {id:'green', label:tag.label, slot:100, state:'linked_unverified'};
+  const front = {...panel.data, lock_name:'Huvudentré', model:'NimlyCodePRO', supported:true,
+    profiles:[{...owner, rfid_tags:[link]}]};
+  const back = {...front, entry_id:'back', lock_name:'Groventré', profiles:[]};
+  panel.data = front;
+  panel.overview = {people:[owner], doors:[front, back]};
+  panel.expandedProfileId = owner.id;
+  panel.bindEvents = () => {};
+  panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
+  const render = () => { Panel.prototype.render.call(panel); return panel.shadowRoot.innerHTML; };
+  const html = render();
+  assert.match(html, /Vid ny registrering används plats 003 \(personens användar-ID\)/);
+  assert.match(html, /<th>Sparad plats<\/th>/);
+  assert.match(html, /Huvudentré<\/td><td>100<\/td>\s*<td>Ingen bekräftad provupplåsning/);
+  assert.match(html, /Visa guide för platsbyte/);
+  assert.doesNotMatch(html, /data-tag-door="green"/);
+  assert.equal(panel.credentialDoors('rfid', owner.id, 'other').length, 2);
+  panel.dialog = {type:'doorGuide', profileId:owner.id, method:'rfid', row:link};
+  assert.match(panel.renderDialog(), /Prova brickan i Huvudentré/);
+  link.state = 'slot_occupied';
+  assert.match(panel.renderDialog(), /data-enrollment-change="cancel"/);
+  assert.doesNotMatch(panel.renderDialog(), /data-enrollment-change="release"|data-rfid-revoke/);
+  link.state = 'revoked';
+  panel.dialog = null;
+  const cleared = render();
+  assert.match(cleared, /data-tag-door="green"/);
+  assert.doesNotMatch(cleared, /guide för platsbyte/);
 });

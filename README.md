@@ -68,9 +68,12 @@ The tag stays with the person when you remove its last door. After removing
 the tag at the lock and checking that it is rejected, choose **Frigör tom
 plats**. A tag without door registrations can be removed from the person's
 list. On upgrade, each existing door registration keeps its slot and status.
-The panel marks registrations on a different physical slot as **Äldre plats**.
-Their guide explains how to clear the old slot at the door before registering
-the tag on the person's fixed slot.
+The tag card shows the slot for new registrations and the slot saved for each
+door (**Sparad plats**). **Ingen bekräftad provupplåsning** means the app has a
+saved link without a confirmed test unlock. If a saved slot differs from the
+person's ID, **Visa guide för platsbyte** explains how to check that slot at
+the door before registering the tag on the person's fixed slot. Adding another
+door becomes available once the old slot has been resolved.
 Older registrations with the same label are kept as separate tags because
 the old records do not identify a shared physical tag.
 
