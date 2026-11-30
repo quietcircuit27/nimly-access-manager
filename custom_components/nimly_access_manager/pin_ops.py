@@ -13,6 +13,7 @@ from homeassistant.components import mqtt
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DOMAIN, SIGNAL_UPDATE
+from .devices import supports_pin
 from .pin_inventory import drop_empty_note, put_empty_note
 from .profile_cleanup import finish_profile_removal
 
@@ -40,9 +41,10 @@ def validate_target(runtime, slot: int, pin: str | None, kind: str) -> str | Non
         return "not_ready"
     lock = runtime["lock"]
     meta = lock["metadata"]
-    if not meta.get("ieee_address") or meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
+    if not meta.get("ieee_address") or not supports_pin(meta):
         return "unsupported"
-    if type(slot) is not int or not 1 <= slot <= 50:
+    min_slot = 3 if meta.get("model_id") == "NimlyCode" else 1
+    if type(slot) is not int or not min_slot <= slot <= 50:
         return "invalid_slot"
     count = lock["telemetry"].get("num_pin_users")
     if isinstance(count, int) and count > 0 and slot > count:

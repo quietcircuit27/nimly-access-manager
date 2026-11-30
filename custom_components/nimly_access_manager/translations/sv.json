@@ -101,11 +101,16 @@
       }
     },
     "error": {
+      "invalid_door": "Välj en tillagd dörr.",
+      "person_in_use": "Personen är redan kopplad till en användare. Öppna användaren i Nimly Access för att lägga till dörren.",
+      "no_free_slots": "Inga lediga användarplatser i kategorin.",
+      "operation_active": "Slutför pågående åtkomständring först.",
+      "not_found": "Användaren finns inte längre.",
       "slot_taken": "Användarplatsen är redan kopplad till en profil.",
       "empty_name": "Ange ett namn.",
       "confirmation_required": "Bekräfta åtgärden.",
       "not_ready": "Integrationen är inte redo.",
-      "unsupported": "NimlyCodePRO eller PIN-gränssnitt kan inte verifieras.",
+      "unsupported": "Låsets PIN-stöd kunde inte verifieras.",
       "invalid_slot": "Ogiltig kodplats.",
       "invalid_pin": "Ange enbart siffror med rätt längd och utan inledande nolla.",
       "busy": "Ett PIN-kommando inväntar fortfarande svar.",

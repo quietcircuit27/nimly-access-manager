@@ -1,7 +1,6 @@
 """Configure Zigbee2MQTT discovery and profiles for individual locks."""
 from __future__ import annotations
 
-from uuid import uuid4
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
@@ -11,7 +10,7 @@ from .devices import base_topic, configured_lock
 from .pin_ops import get_runtime, submit
 from .profiles import managed_status
 from .enrollment import profile_has_credentials
-from .slot_allocator import allocate_slot
+from .people import PersonError, save_person
 
 
 class NimlyAccessManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -107,26 +106,23 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
             )
         return vol.Schema(fields)
 
-    def _validate(self, data, exclude_id=None):
-        if not data["name"].strip():
+    def _save_person(self, user_input, profile_id=None):
+        name = user_input["name"].strip()
+        if not name:
             return {"base": "empty_name"}
-        if exclude_id is None and allocate_slot(data["category"], self.config_entry.options) is None:
-            return {"base": "slot_taken"}
+        fields = {"name": name, "category": user_input["category"], "person_entity_id": user_input.get("person_entity_id") or None}
+        try:
+            save_person(self.hass, fields, [self.config_entry.entry_id], profile_id)
+        except PersonError as exc:
+            return {"base": exc.code}
         return {}
 
     async def async_step_add(self, user_input=None):
         errors = {}
         if user_input is not None:
-            errors = self._validate(user_input)
+            errors = self._save_person(user_input)
             if not errors:
-                profile = {
-                    "id": uuid4().hex,
-                    "name": user_input["name"].strip(),
-                    "slot": allocate_slot(user_input["category"], self.config_entry.options),
-                    "category": user_input["category"],
-                    "person_entity_id": user_input.get("person_entity_id") or None,
-                }
-                return self._store([*self._profiles(), profile])
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
         return self.async_show_form(step_id="add", data_schema=self._profile_schema(), errors=errors)
 
     async def async_step_edit(self, user_input=None):
@@ -146,16 +142,9 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason="no_profiles")
         errors = {}
         if user_input is not None:
-            errors = self._validate(user_input, self._selected)
+            errors = self._save_person(user_input, self._selected)
             if not errors:
-                updated = dict(current)
-                updated.update({
-                    "name": user_input["name"].strip(),
-                    "slot": current["slot"],
-                    "category": user_input["category"],
-                    "person_entity_id": user_input.get("person_entity_id") or None,
-                })
-                return self._store([updated if p["id"] == self._selected else p for p in self._profiles()])
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
         return self.async_show_form(
             step_id="edit_details", data_schema=self._profile_schema(current), errors=errors
         )

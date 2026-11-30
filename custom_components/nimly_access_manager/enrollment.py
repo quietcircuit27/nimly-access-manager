@@ -22,7 +22,7 @@ class NoFreeSlot(ValueError):
     pass
 
 
-def reserve(options, method, profile, label):
+def reserve(options, method, profile, label, *, min_slot=1):
     """The caller commits before yielding to other websocket handlers."""
     rows = held(options, method)
     pending = next((r for r in rows if r["profile_id"] == profile["id"] and r["state"] in PENDING), None)
@@ -32,8 +32,8 @@ def reserve(options, method, profile, label):
     used.update(options.get("other_credential_slots", {}).get(method, []))
     limit = LIMIT[method]
     slot = profile["slot"]
-    if not 1 <= slot <= limit or slot in used:
-        slot = next((i for i in range(1, limit + 1) if i not in used), None)
+    if not min_slot <= slot <= limit or slot in used:
+        slot = next((i for i in range(min_slot, limit + 1) if i not in used), None)
     if slot is None:
         raise NoFreeSlot("Alla användarplatser för metoden är upptagna.")
     row = {"id": uuid4().hex, "profile_id": profile["id"], "slot": slot, "label": label,
@@ -42,13 +42,13 @@ def reserve(options, method, profile, label):
     return {**options, key: [*options.get(key, []), row]}, row
 
 
-def change(options, method, credential_id, operation, now=None):
+def change(options, method, credential_id, operation, now=None, *, code_model=False):
     key = REGISTER[method]
     rows = options.get(key, [])
     row = next((r for r in held(options, method) if r["id"] == credential_id), None)
     if not row:
         raise ValueError("Accessen finns inte längre.")
-    if operation == "release" and (row["state"] in PENDING or method == "fingerprintsensor"):
+    if operation == "release" and (row["state"] in PENDING or method == "fingerprintsensor" or code_model):
         updated = {**row, "state": "revoked"}
     elif operation == "ready" and row["state"] in PENDING:
         started = time() if now is None else now
@@ -62,7 +62,7 @@ def change(options, method, credential_id, operation, now=None):
         remaining = [r for r in rows if r["id"] != credential_id]
         options = {**options, key: remaining, "other_credential_slots": unavailable}
         try:
-            return reserve(options, method, profile, row["label"])
+            return reserve(options, method, profile, row["label"], min_slot=3 if code_model else 1)
         except NoFreeSlot:
             return options, None
     else:

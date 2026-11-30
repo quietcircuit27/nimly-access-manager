@@ -1,7 +1,6 @@
 """Admin-only websocket API for Nimly pilot profiles and controlled PIN operations."""
 from __future__ import annotations
 
-from uuid import uuid4
 from time import time
 import re
 
@@ -10,10 +9,11 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
-from .devices import configured_lock, base_topic, discovery_status, lock_name, lock_id
+from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id
 from .events import HISTORY_LIMIT
 from .pin_ops import get_runtime, submit, resolve_uncertain
-from .slot_allocator import allocate_slot, SLOT_RANGES
+from .slot_allocator import SLOT_RANGES
+from .people import PersonError, save_person
 from .profiles import managed_status
 from .pin_inventory import pin_inventory_state, put_empty_note
 from .schedules import validate_schedule, preview
@@ -52,6 +52,11 @@ def _status(hass, entry):
     lock = runtime.get("lock", {}) if runtime else {}
     metadata = lock.get("metadata", {})
     telemetry = lock.get("telemetry", {})
+    # Hide superseded Connect notes in the view. A name match never grants access.
+    configured_names = {lock_name(e).casefold() for e in hass.config_entries.async_entries(DOMAIN)
+                        if not e.data.get("discovery_only") and base_topic(e) == base_topic(entry)}
+    external = {key: door for key, door in entry.data.get("external_locks", {}).items()
+                if door["name"].casefold() not in configured_names}
     return {
         "lock_name": lock_name(entry) if not entry.data.get("discovery_only") else "",
         "lock_id": lock_id(entry) if not entry.data.get("discovery_only") else None,
@@ -67,16 +72,17 @@ def _status(hass, entry):
                 "name": lock_name(entry),
                 "management": "managed",
                 "provider": "Zigbee2MQTT",
-                "controllable": metadata.get("model_id") == "NimlyCodePRO",
+                "controllable": supports_pin(metadata),
                 "model": metadata.get("model_id") or entry.data.get("model_id"),
                 "battery": telemetry.get("battery"),
                 "linkquality": telemetry.get("linkquality"),
                 "lock_state": telemetry.get("lock_state"),
             },
-            *entry.data.get("external_locks", {}).values(),
+            *external.values(),
         ] if not entry.data.get("discovery_only") else [],
         "model": metadata.get("model_id") or entry.data.get("model_id"),
         "supported": bool(metadata.get("supported")),
+        "supports_pin": supports_pin(metadata),
         "battery": telemetry.get("battery"),
         "linkquality": telemetry.get("linkquality"),
         "lock_state": telemetry.get("lock_state"),
@@ -88,7 +94,7 @@ def _status(hass, entry):
         "profile_delete_intent": entry.options.get("profile_delete_intent"),
         "expiry_diagnostics": entry.options.get("expiry_diagnostics", []),
         "slot_ranges": {category: [min(slots), max(slots)] for category, slots in SLOT_RANGES.items()},
-        "profiles": [{**p, "external_access": _external_access(entry, p["id"]), "fingerprints": [r for r in enrollment.held(entry.options, "fingerprintsensor") if r["profile_id"] == p["id"]], "rfid_tags": [dict(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]], "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
+        "profiles": [{**p, "external_access": [key for key in _external_access(entry, p["id"]) if key in external], "fingerprints": [r for r in enrollment.held(entry.options, "fingerprintsensor") if r["profile_id"] == p["id"]], "rfid_tags": [dict(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]], "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
                       "schedule_preview": preview(entry.options.get("schedules", {}).get(p["id"])),
                       "pin_status": managed_status(entry.options, p),
                       "pin_inventory_state": pin_inventory_state(entry.options, p),
@@ -100,13 +106,26 @@ def _status(hass, entry):
 
 @callback
 @websocket_api.require_admin
-@websocket_api.websocket_command({vol.Required("type"): "nimly_access_manager/status", vol.Optional("entry_id"): str})
+@websocket_api.websocket_command({vol.Required("type"): "nimly_access_manager/status", vol.Optional("entry_id"): str, vol.Optional("overview"): bool})
 def ws_status(hass, connection, msg):
     entry = _entry(hass, msg, status=True)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Nimly integration not configured")
         return
-    connection.send_result(msg["id"], _status(hass, entry))
+    result = _status(hass, entry)
+    if msg.get("overview"):
+        doors = []
+        available = {}
+        inventory_received = False
+        for other in hass.config_entries.async_entries(DOMAIN):
+            status = result if other.entry_id == entry.entry_id else _status(hass, other)
+            if not other.data.get("discovery_only"):
+                doors.append(dict(status))
+            inventory_received |= status["inventory_received"]
+            for device in status["available_devices"]:
+                available[(base_topic(other), device["ieee_address"])] = {**device, "source_entry_id": other.entry_id}
+        result.update(doors=doors, available_devices=list(available.values()), inventory_received=inventory_received)
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.require_admin
@@ -142,6 +161,7 @@ async def ws_device_add(hass, connection, msg):
 @websocket_api.websocket_command({
     vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/profile_save",
+    vol.Optional("entry_ids"): [str],
     vol.Optional("profile_id"): str,
     vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
     vol.Required("category"): vol.In(["family", "guest", "service"]),
@@ -161,56 +181,18 @@ def ws_profile_save(hass, connection, msg):
     if person and (not person.startswith("person.") or hass.states.get(person) is None):
         connection.send_error(msg["id"], "invalid_person", "Unknown Home Assistant person")
         return
-    profiles = _profiles(entry)
     profile_id = msg.get("profile_id")
-    old = next((p for p in profiles if p["id"] == profile_id), None) if profile_id else None
-    if entry.options.get("rfid_operation"):
-        connection.send_error(msg["id"], "rfid_unresolved", "Verify RFID removal before editing profiles")
+    old = next((p for p in _profiles(entry) if p["id"] == profile_id), None)
+    if "slot" in msg and (not old or msg["slot"] != old["slot"]):
+        connection.send_error(msg["id"], "slot_immutable", "Användarplatsen tilldelas av integrationen.")
         return
-    if old and is_locked(entry.options.get("expiry_job")) and entry.options["expiry_job"].get("profile_id") == old["id"]:
-        connection.send_error(msg["id"], "expiry_armed", "Finish expiration before editing this profile")
+    try:
+        person_id, slots = save_person(hass, {"name": name, "category": msg["category"], "person_entity_id": person or None},
+                                       msg.get("entry_ids", [entry.entry_id]), profile_id)
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
         return
-    intent = entry.options.get("profile_delete_intent") or {}
-    if old and intent.get("profile_id") == old["id"]:
-        connection.send_error(msg["id"], "deletion_pending", "Profile deletion awaits verified PIN revocation")
-        return
-    if profile_id and old is None:
-        connection.send_error(msg["id"], "not_found", "Profile no longer exists")
-        return
-    runtime = get_runtime(hass, entry)
-    if runtime and (runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold")):
-        connection.send_error(msg["id"], "pin_busy", "Finish or resolve PIN operation before moving profiles")
-        return
-    # Existing profiles always keep their assigned slot; category changes never move a live PIN.
-    # Client-supplied slot changes are rejected, and new profiles receive a server-side allocation.
-    if old:
-        slot = old["slot"]
-        if "slot" in msg and msg["slot"] != slot:
-            connection.send_error(msg["id"], "slot_immutable", "Existing slot cannot be changed from panel")
-            return
-    else:
-        if "slot" in msg:
-            connection.send_error(msg["id"], "slot_automatic", "New profile slots are allocated by the server")
-            return
-        slot = allocate_slot(msg["category"], entry.options, runtime)
-        if slot is None:
-            connection.send_error(msg["id"], "no_free_slots", "No unreserved slots left in category")
-            return
-    managed = entry.options.get("managed_slots", {})
-    if any(p["slot"] == slot and p["id"] != profile_id for p in profiles) or managed.get(str(slot)) not in (None, profile_id):
-        connection.send_error(msg["id"], "slot_taken", "Slot reserved by another profile")
-        return
-    updated = {
-        **(old or {}),
-        "id": profile_id or uuid4().hex,
-        "name": name,
-        "slot": slot,
-        "category": msg["category"],
-        "person_entity_id": person or None,
-    }
-    new_profiles = [updated if p["id"] == profile_id else p for p in profiles] if old else [*profiles, updated]
-    hass.config_entries.async_update_entry(entry, options={**entry.options, "profiles": new_profiles})
-    connection.send_result(msg["id"], {"profile_id": updated["id"], "slot": slot})
+    connection.send_result(msg["id"], {"profile_id": person_id, "slot": slots.get(entry.entry_id), "slots": slots})
 
 
 @callback
@@ -489,8 +471,8 @@ def ws_expiry_arm(hass, connection, msg):
         connection.send_error(msg["id"], "pin_busy", "Resolve pending PIN operation first")
         return
     meta = runtime.get("lock", {}).get("metadata", {})
-    if meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
-        connection.send_error(msg["id"], "unsupported", "Nimly Code PRO metadata not ready")
+    if not supports_pin(meta):
+        connection.send_error(msg["id"], "unsupported", "Låsets PIN-stöd kunde inte verifieras.")
         return
     error, end, slot = arm_check(entry.options, msg["profile_id"])
     if error:
@@ -583,14 +565,16 @@ def ws_enroll(hass, connection, msg):
         return
     runtime = get_runtime(hass, entry) or {}
     metadata = runtime.get("lock", {}).get("metadata", {})
-    if metadata.get("model_id") != "NimlyCodePRO" or not metadata.get("supported"):
-        connection.send_error(msg["id"], "unsupported_lock", "Dörrguiden kräver en identifierad Code Pro.")
+    model = metadata.get("model_id")
+    if (not metadata.get("supported") or model not in ("NimlyCodePRO", "NimlyCode")
+            or (msg["method"] == "fingerprintsensor" and model != "NimlyCodePRO")):
+        connection.send_error(msg["id"], "unsupported_lock", "Låset saknar stöd för den valda metoden.")
         return
     if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "operation_active", "Slutför pågående borttagning först.")
         return
     try:
-        options, row = enrollment.reserve(entry.options, msg["method"], profile, msg["label"])
+        options, row = enrollment.reserve(entry.options, msg["method"], profile, msg["label"], min_slot=3 if model == "NimlyCode" else 1)
     except ValueError as exc:
         connection.send_error(msg["id"], "no_free_slot", str(exc))
         return
@@ -617,7 +601,8 @@ def ws_enrollment_change(hass, connection, msg):
         connection.send_error(msg["id"], "confirmation_required", "Bekräfta att platsen är tom på låset.")
         return
     try:
-        options, row = enrollment.change(entry.options, msg["method"], msg["credential_id"], msg["operation"])
+        options, row = enrollment.change(entry.options, msg["method"], msg["credential_id"], msg["operation"],
+                                         code_model=entry.data.get("model_id") == "NimlyCode")
     except ValueError as exc:
         connection.send_error(msg["id"], "invalid_operation", str(exc))
         return

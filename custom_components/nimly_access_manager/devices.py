@@ -26,6 +26,11 @@ def lock_id(entry):
     return "huvudentre" if entry.data.get("legacy") or not entry.data.get("ieee_address") else entry.data["ieee_address"]
 
 
+def supports_pin(metadata):
+    return (metadata.get("model_id") in ("NimlyCode", "NimlyCodePRO") and bool(metadata.get("supported"))
+            and "pin_code" in metadata.get("exposes", ()))
+
+
 def door_endpoint(endpoints):
     """Only address an endpoint explicitly advertising the Door Lock server."""
     if not isinstance(endpoints, dict):
