@@ -16,7 +16,7 @@ def append_unlock(history: list, event: dict, at: str) -> list:
     return [{"at": at, **row}, *history[:HISTORY_LIMIT - 1]]
 
 
-def normalized_event(safe: dict) -> dict | None:
+def normalized_event(safe: dict, lock_id: str) -> dict | None:
     """Return the action, or None for ordinary status-only updates."""
     action = safe.get("action")
     if action not in VALID_ACTIONS:
@@ -31,7 +31,7 @@ def normalized_event(safe: dict) -> dict | None:
     if method in {"unattributed", "unknown", "self", "zigbee"}:
         slot = None
     return {
-        "lock_id": "huvudentre",
+        "lock_id": lock_id,
         "action": action,
         "method": method,
         "user_slot": slot,

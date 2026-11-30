@@ -9,7 +9,8 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
-from .const import DOMAIN, TARGET_LOCK, EXTERNAL_LOCKS
+from .const import DOMAIN
+from .devices import configured_lock, base_topic, discovery_status, lock_name, lock_id
 from .events import HISTORY_LIMIT
 from .pin_ops import get_runtime, submit, resolve_uncertain
 from .slot_allocator import allocate_slot, SLOT_RANGES
@@ -22,9 +23,16 @@ from . import enrollment
 from .rfid_ops import credentials, link as link_rfid, revoke as revoke_rfid, resolve as resolve_rfid
 
 
-def _entry(hass):
+def _entry(hass, msg, *, status=False):
     entries = hass.config_entries.async_entries(DOMAIN)
-    return entries[0] if entries else None
+    if "entry_id" in msg:
+        entry = next((e for e in entries if e.entry_id == msg["entry_id"]), None)
+        return entry if entry and (status or not entry.data.get("discovery_only")) else None
+    # Older clients only knew about the original pilot lock.
+    legacy = next((e for e in entries if e.data.get("legacy")), None)
+    if legacy or not status:
+        return legacy
+    return next((e for e in entries if not e.data.get("discovery_only")), entries[0] if entries else None)
 
 
 def _profiles(entry):
@@ -36,34 +44,38 @@ def _external_access(entry, profile_id: str) -> list[str]:
     raw = entry.options.get("external_access", {}).get(profile_id, [])
     if not isinstance(raw, list):
         return []
-    return [lock_id for lock_id in raw if lock_id in EXTERNAL_LOCKS]
+    return [lock_id for lock_id in raw if lock_id in entry.data.get("external_locks", {})]
 
 
 def _status(hass, entry):
     runtime = get_runtime(hass, entry)
-    lock = runtime.get(TARGET_LOCK, {}) if runtime else {}
+    lock = runtime.get("lock", {}) if runtime else {}
     metadata = lock.get("metadata", {})
     telemetry = lock.get("telemetry", {})
     return {
-        "lock_name": TARGET_LOCK,
+        "lock_name": lock_name(entry) if not entry.data.get("discovery_only") else "",
+        "lock_id": lock_id(entry) if not entry.data.get("discovery_only") else None,
+        "discovery_only": bool(entry.data.get("discovery_only")),
+        "present": entry.data.get("ieee_address") in (runtime or {}).get("inventory", {}),
+        **discovery_status(hass, entry),
         "entry_id": entry.entry_id,
-        "unlock_history": runtime["unlock_history"] if runtime else None,
+        "unlock_history": runtime.get("unlock_history") if runtime else None,
         "history_limit": HISTORY_LIMIT,
         "locks": [
             {
-                "id": "huvudentre",
-                "name": TARGET_LOCK,
+                "id": lock_id(entry),
+                "name": lock_name(entry),
                 "management": "managed",
                 "provider": "Zigbee2MQTT",
-                "controllable": True,
-                "model": metadata.get("model_id"),
+                "controllable": metadata.get("model_id") == "NimlyCodePRO",
+                "model": metadata.get("model_id") or entry.data.get("model_id"),
                 "battery": telemetry.get("battery"),
                 "linkquality": telemetry.get("linkquality"),
                 "lock_state": telemetry.get("lock_state"),
             },
-            *[dict(lock) for lock in EXTERNAL_LOCKS.values()],
-        ],
-        "model": metadata.get("model_id"),
+            *entry.data.get("external_locks", {}).values(),
+        ] if not entry.data.get("discovery_only") else [],
+        "model": metadata.get("model_id") or entry.data.get("model_id"),
         "supported": bool(metadata.get("supported")),
         "battery": telemetry.get("battery"),
         "linkquality": telemetry.get("linkquality"),
@@ -88,18 +100,47 @@ def _status(hass, entry):
 
 @callback
 @websocket_api.require_admin
-@websocket_api.websocket_command({vol.Required("type"): "nimly_access_manager/status"})
+@websocket_api.websocket_command({vol.Required("type"): "nimly_access_manager/status", vol.Optional("entry_id"): str})
 def ws_status(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg, status=True)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Nimly integration not configured")
         return
     connection.send_result(msg["id"], _status(hass, entry))
 
 
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/device_add",
+    vol.Required("entry_id"): str,
+    vol.Required("ieee_address"): str,
+})
+@websocket_api.async_response
+async def ws_device_add(hass, connection, msg):
+    source = _entry(hass, msg, status=True)
+    state = get_runtime(hass, source) if source else None
+    device = (state or {}).get("inventory", {}).get(msg["ieee_address"])
+    if device is None:
+        connection.send_error(msg["id"], "device_unavailable", "Låset finns inte i den aktuella MQTT-listan.")
+        return
+    entries = hass.config_entries.async_entries(DOMAIN)
+    existing = configured_lock(entries, base_topic(source), device)
+    if existing:
+        connection.send_result(msg["id"], {"entry_id": existing.entry_id})
+        return
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "import"}, data={
+        "entry_id": source.entry_id, "ieee_address": device["ieee_address"]})
+    added = configured_lock(hass.config_entries.async_entries(DOMAIN), base_topic(source), device)
+    if not added:
+        connection.send_error(msg["id"], result.get("reason", "not_added"), "Låset kunde inte läggas till. Uppdatera listan.")
+        return
+    connection.send_result(msg["id"], {"entry_id": added.entry_id})
+
+
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/profile_save",
     vol.Optional("profile_id"): str,
     vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
@@ -108,7 +149,7 @@ def ws_status(hass, connection, msg):
     vol.Optional("person_entity_id", default=""): str,
 })
 def ws_profile_save(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -175,12 +216,13 @@ def ws_profile_save(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/unlock_notifications",
     vol.Required("profile_id"): str,
     vol.Required("target"): str,
 })
 def ws_unlock_notifications(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     profiles = _profiles(entry) if entry else []
     profile = next((p for p in profiles if p["id"] == msg["profile_id"]), None)
     if profile is None:
@@ -204,13 +246,14 @@ def ws_unlock_notifications(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/profile_mark_empty",
     vol.Required("profile_id"): str,
     vol.Required("confirm_physical_check"): vol.Equal(True),
 })
 def ws_profile_mark_empty(hass, connection, msg):
     """Annotate an unknown legacy PIN slot; never send a lock command."""
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -237,6 +280,7 @@ def ws_profile_mark_empty(hass, connection, msg):
 
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/profile_delete",
     vol.Required("profile_id"): str,
     vol.Required("confirm"): vol.Equal(True),
@@ -245,7 +289,7 @@ def ws_profile_mark_empty(hass, connection, msg):
 @websocket_api.async_response
 async def ws_profile_delete(hass, connection, msg):
     """Request PIN revocation first; retain profile until matching ACK or manual check."""
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -296,11 +340,12 @@ async def ws_profile_delete(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/profile_delete_cancel",
     vol.Required("confirm"): vol.Equal(True),
 })
 def ws_profile_delete_cancel(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry or not entry.options.get("profile_delete_intent"):
         connection.send_error(msg["id"], "not_pending", "No pending profile removal")
         return
@@ -317,6 +362,7 @@ def ws_profile_delete_cancel(hass, connection, msg):
 
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/pin_submit",
     vol.Required("profile_id"): str,
     vol.Required("operation"): vol.In(["add", "delete"]),
@@ -326,7 +372,7 @@ def ws_profile_delete_cancel(hass, connection, msg):
 })
 @websocket_api.async_response
 async def ws_pin_submit(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -368,13 +414,14 @@ async def ws_pin_submit(hass, connection, msg):
 
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/pin_resolve",
     vol.Required("success"): bool,
     vol.Required("confirm"): vol.Equal(True),
 })
 @websocket_api.async_response
 async def ws_pin_resolve(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -395,12 +442,13 @@ async def ws_pin_resolve(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/schedule_save",
     vol.Required("profile_id"): str,
     vol.Required("schedule"): dict,
 })
 def ws_schedule_save(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -426,12 +474,13 @@ def ws_schedule_save(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/expiry_arm",
     vol.Required("profile_id"): str,
     vol.Required("confirm"): vol.Equal(True),
 })
 def ws_expiry_arm(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -439,7 +488,7 @@ def ws_expiry_arm(hass, connection, msg):
     if not runtime or runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold"):
         connection.send_error(msg["id"], "pin_busy", "Resolve pending PIN operation first")
         return
-    meta = runtime.get(TARGET_LOCK, {}).get("metadata", {})
+    meta = runtime.get("lock", {}).get("metadata", {})
     if meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
         connection.send_error(msg["id"], "unsupported", "Nimly Code PRO metadata not ready")
         return
@@ -456,11 +505,12 @@ def ws_expiry_arm(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/expiry_cancel",
     vol.Required("confirm"): vol.Equal(True),
 })
 def ws_expiry_cancel(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     job = dict(entry.options.get("expiry_job") or {}) if entry else {}
     if job.get("state") not in ("armed", "confirmed", "failed_open"):
         connection.send_error(msg["id"], "not_cancellable", "An expiry is being processed or is unresolved")
@@ -476,12 +526,13 @@ def ws_expiry_cancel(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/expiry_reconcile",
     vol.Required("success"): bool,
     vol.Required("confirm"): vol.Equal(True),
 })
 def ws_expiry_reconcile(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     job = dict(entry.options.get("expiry_job") or {}) if entry else {}
     runtime = get_runtime(hass, entry) if entry else None
     if not runtime or job.get("state") != "uncertain" or runtime.get("pending"):
@@ -516,19 +567,20 @@ def ws_expiry_reconcile(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/enroll",
     vol.Required("method"): vol.In(list(enrollment.REGISTER)),
     vol.Required("profile_id"): str,
     vol.Required("label"): vol.All(str, str.strip, vol.Length(min=1, max=60)),
 })
 def ws_enroll(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None) if entry else None
     if not profile:
         connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
         return
     runtime = get_runtime(hass, entry) or {}
-    metadata = runtime.get(TARGET_LOCK, {}).get("metadata", {})
+    metadata = runtime.get("lock", {}).get("metadata", {})
     if metadata.get("model_id") != "NimlyCodePRO" or not metadata.get("supported"):
         connection.send_error(msg["id"], "unsupported_lock", "Dörrguiden kräver en identifierad Code Pro.")
         return
@@ -547,6 +599,7 @@ def ws_enroll(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/enrollment_change",
     vol.Required("method"): vol.In(list(enrollment.REGISTER)),
     vol.Required("credential_id"): str,
@@ -554,7 +607,7 @@ def ws_enroll(hass, connection, msg):
     vol.Optional("confirm_slot_empty"): vol.Equal(True),
 })
 def ws_enrollment_change(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry or entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "unavailable", "Accessregistret är upptaget.")
         return
@@ -573,6 +626,7 @@ def ws_enrollment_change(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/rfid_link",
     vol.Required("profile_id"): str,
     vol.Required("slot"): vol.All(vol.Coerce(int), vol.Range(min=1, max=999)),
@@ -580,7 +634,7 @@ def ws_enrollment_change(hass, connection, msg):
     vol.Required("confirm_registered"): vol.Equal(True),
 })
 def ws_rfid_link(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry or not any(p["id"] == msg["profile_id"] for p in _profiles(entry)):
         connection.send_error(msg["id"], "not_found", "Profile not found")
         return
@@ -597,13 +651,14 @@ def ws_rfid_link(hass, connection, msg):
 
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/rfid_revoke",
     vol.Required("credential_id"): str,
     vol.Required("confirm_slot_owner"): vol.Equal(True),
 })
 @websocket_api.async_response
 async def ws_rfid_revoke(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -617,12 +672,13 @@ async def ws_rfid_revoke(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/rfid_resolve",
     vol.Required("success"): bool,
     vol.Required("confirm_physical_test"): vol.Equal(True),
 })
 def ws_rfid_resolve(hass, connection, msg):
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
@@ -637,23 +693,27 @@ def ws_rfid_resolve(hass, connection, msg):
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
+    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/external_access_set",
     vol.Required("profile_id"): str,
-    vol.Required("lock_id"): vol.In(list(EXTERNAL_LOCKS)),
+    vol.Required("lock_id"): str,
     vol.Required("has_access"): bool,
     vol.Required("confirm_external"): vol.Equal(True),
 })
 def ws_external_access_set(hass, connection, msg):
     """Record external access locally. This command never talks to MQTT, Zigbee, or the lock."""
-    entry = _entry(hass)
+    entry = _entry(hass, msg)
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
     if not any(p.get("id") == msg["profile_id"] for p in _profiles(entry)):
         connection.send_error(msg["id"], "not_found", "Profile not found")
         return
+    if msg["lock_id"] not in entry.data.get("external_locks", {}):
+        connection.send_error(msg["id"], "unknown_lock", "Okänt externt lås.")
+        return
     mapping = {k: list(v) for k, v in entry.options.get("external_access", {}).items() if isinstance(v, list)}
-    current = {lock_id for lock_id in mapping.get(msg["profile_id"], []) if lock_id in EXTERNAL_LOCKS}
+    current = {lock_id for lock_id in mapping.get(msg["profile_id"], []) if lock_id in entry.data.get("external_locks", {})}
     if msg["has_access"]:
         current.add(msg["lock_id"])
     else:
@@ -673,5 +733,5 @@ def ws_external_access_set(hass, connection, msg):
 
 def register(hass: HomeAssistant):
     websocket_api.async_register_command(hass, ws_unlock_notifications)
-    for command in (ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
+    for command in (ws_device_add, ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
         websocket_api.async_register_command(hass, command)

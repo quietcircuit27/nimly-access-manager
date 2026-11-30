@@ -33,7 +33,7 @@ rfid = load_rfid_ops()
 class RfidPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.entry = SimpleNamespace(
-            data={"base_topic": "/test-zigbee/"},
+            data={"base_topic": "/test-zigbee/", "ieee_address": "0x00000000000000aa"},
             options={"rfid_credentials": [{
                 "id": "tag-1", "profile_id": "person-1", "slot": 12,
                 "state": "linked_unverified",
@@ -44,15 +44,16 @@ class RfidPublicationTests(unittest.IsolatedAsyncioTestCase):
             entry.options = options
 
         self.hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=update_entry))
-        self.runtime = {rfid.TARGET_LOCK: {"metadata": {
-            "model_id": "NimlyCodePRO", "supported": True,
+        self.runtime = {"lock": {"metadata": {
+            "model_id": "NimlyCodePRO", "supported": True, "door_endpoint": 9,
+            "ieee_address": self.entry.data["ieee_address"],
         }}}
 
     async def test_uses_validated_lock_and_requires_physical_verification(self):
         import json
 
         async def published(hass, topic, payload, *, qos, retain):
-            self.assertEqual(topic, "test-zigbee/Testlås/11/set")
+            self.assertEqual(topic, "test-zigbee/0x00000000000000aa/9/set")
             self.assertEqual(json.loads(payload), {"command": {
                 "cluster": "closuresDoorLock", "command": "clearRfidCode",
                 "payload": {"userid": 12},
@@ -61,20 +62,19 @@ class RfidPublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(retain, False)
             self.assertEqual(self.entry.options["rfid_operation"]["state"], "dispatching")
 
-        runtime = {"Testlås": self.runtime[rfid.TARGET_LOCK]}
-        with patch.object(rfid, "TARGET_LOCK", "Testlås"), patch.object(
+        with patch.object(
             rfid.mqtt, "async_publish", AsyncMock(side_effect=published)
         ) as publish:
-            self.assertIsNone(await rfid.revoke(self.hass, self.entry, runtime, "tag-1"))
+            self.assertIsNone(await rfid.revoke(self.hass, self.entry, self.runtime, "tag-1"))
             self.assertEqual(self.entry.options["rfid_operation"]["state"], "verify_required")
             self.assertEqual(self.entry.options["rfid_credentials"][0]["state"], "linked_unverified")
-            self.assertEqual(await rfid.revoke(self.hass, self.entry, runtime, "tag-1"), "rfid_unresolved")
+            self.assertEqual(await rfid.revoke(self.hass, self.entry, self.runtime, "tag-1"), "rfid_unresolved")
             publish.assert_awaited_once()
 
     async def test_other_supported_lock_does_not_authorize_target(self):
-        runtime = {"Annan dörr": self.runtime[rfid.TARGET_LOCK]}
+        self.runtime["lock"]["metadata"]["ieee_address"] = "0x00000000000000bb"
         with patch.object(rfid.mqtt, "async_publish", AsyncMock()) as publish:
-            self.assertEqual(await rfid.revoke(self.hass, self.entry, runtime, "tag-1"), "unsupported_lock")
+            self.assertEqual(await rfid.revoke(self.hass, self.entry, self.runtime, "tag-1"), "unsupported_lock")
             publish.assert_not_awaited()
             self.assertNotIn("rfid_operation", self.entry.options)
 

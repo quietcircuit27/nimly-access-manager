@@ -2,7 +2,7 @@
 
 Custom Home Assistant integration for managing Nimly lock access through Zigbee2MQTT.
 
-> Beta software. The current guarded multi-lock pilot only sends lock-management commands to the configured test lock path. External locks such as Groventre are represented as externally managed metadata unless explicitly supported by the integration.
+> Beta software for Nimly locks paired to Zigbee2MQTT.
 
 ## Installation with HACS
 
@@ -26,14 +26,28 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b1**
+Current packaged version: **1.0.0b2**
+
+## Adding locks
+
+Open **Nimly Access → Lägg till lås**. Choose a Nimly lock from the configured
+Zigbee2MQTT bridge and select **Lägg till**. Switch between added doors using
+**Lås**. Each door has its own user slots, profiles, events and notification settings.
+The integration follows a selected device by its IEEE address when its MQTT name changes.
+Code Pro supports access management. Other discovered Nimly locks, including Code,
+show the state and unlock events reported by the converter.
+
+On upgrade, the existing Huvudentré configuration, profiles and history stay together.
+Its first matching bridge inventory binds the existing entry to the Code Pro's IEEE
+address. Existing Groventré notes remain local to the original entry while the
+physical door is on Nimly Connect.
 
 ## Unlock history and notifications
 
-Open **Nimly Access → Händelselogg** to see the last 200 observed unlocks of Huvudentré.
+Open **Nimly Access → Händelselogg** to expand the last 200 observed unlocks of the selected door. Select the heading again to collapse it.
 Each row shows the reception time in Home Assistant's time zone, the profile name at
 that time, the method and the reported user slot. Use the person filter to see one
-user's unlocks. History starts at installation of this version and survives restarts.
+user's unlocks. History survives restarts and upgrades.
 Unmatched slots and remote unlocks appear under **Okänd användare**. A PIN slot
 requires a confirmed owner. An RFID or fingerprint slot requires a matching
 credential for that method, including previously linked RFID credentials.

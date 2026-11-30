@@ -12,7 +12,7 @@ vm.runInNewContext(readFileSync(resolve(__dirname, '../custom_components/nimly_a
 
 function setup() {
   const panel = new Panel();
-  panel.data = {entry_id:'house', profiles:[], unlock_history:[], history_limit:200};
+  panel.data = {entry_id:'house', lock_id:'0x1234', lock_name:'Kontor', profiles:[], unlock_history:[], history_limit:200};
   panel.render = () => {};
   panel.refresh = async () => {};
   const preferences = new Map();
@@ -50,7 +50,7 @@ test('install once, change one recipient, disable independently and repair manag
   assert.equal(writes.length, 1);
   const [rule] = writes;
   assert.equal(rule.triggers[0].event_type, 'nimly_access_event');
-  assert.deepEqual({...rule.triggers[0].event_data}, {entry_id:'house', lock_id:'huvudentre', action:'unlock'});
+  assert.deepEqual({...rule.triggers[0].event_data}, {entry_id:'house', lock_id:'0x1234', action:'unlock'});
   assert.equal(preferences.get('Anna'), 'notify.mobile_app_phone');
   await save('Anna', '');
   assert.deepEqual([...preferences], [['Anna',''],['Bo','persistent_notification.create']]);
@@ -89,4 +89,45 @@ test('history filter preserves historical identities, escapes names and renders 
   assert.match(html, /12:00:00/);
   assert.doesNotMatch(html, /13:00:00/);
   assert.match(html, /<td>Okänd användare<\/td>/);
+});
+
+test('history stays collapsed or expanded when the panel refreshes', () => {
+  const {panel} = setup();
+  const root = {innerHTML:'', querySelector:() => null};
+  panel.shadowRoot = root;
+  panel.bindEvents = () => {};
+  const render = Panel.prototype.render.bind(panel);
+  render();
+  assert.match(root.innerHTML, /data-history\s*><summary>Händelselogg/);
+  root.querySelector = selector => selector === '[data-history]' ? {open:true} : null;
+  render();
+  assert.match(root.innerHTML, /data-history open><summary>Händelselogg/);
+  root.querySelector = selector => selector === '[data-history]' ? {open:false} : null;
+  render();
+  assert.match(root.innerHTML, /data-history\s*><summary>Händelselogg/);
+});
+
+test('adding a discovered lock opens its entry and ignores an older pending status', async () => {
+  const {panel} = setup();
+  const old = panel.data;
+  panel.selectedEntryId = old.entry_id;
+  panel.refresh = Panel.prototype.refresh;
+  let finishOld;
+  const calls = [];
+  panel._hass.callWS = async msg => {
+    calls.push({...msg});
+    if (msg.type.endsWith('/device_add')) return {entry_id:'second'};
+    if (msg.entry_id === old.entry_id) return new Promise(resolve => { finishOld = resolve; });
+    return {...old, entry_id:'second', lock_name:'Garage'};
+  };
+  const earlier = panel.refresh();
+  await panel.addDevice('0x00000000000000bb');
+  finishOld(old);
+  await earlier;
+  assert.equal(panel.data.entry_id, 'second');
+  assert.deepEqual(calls, [
+    {type:'nimly_access_manager/status', entry_id:'house'},
+    {type:'nimly_access_manager/device_add', entry_id:'house', ieee_address:'0x00000000000000bb'},
+    {type:'nimly_access_manager/status', entry_id:'second'}
+  ]);
 });

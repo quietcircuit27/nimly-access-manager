@@ -2,8 +2,8 @@
   "config": {
     "step": {
       "user": {
-        "title": "Huvudentré test – endast läsning",
-        "description": "Huvudentré pilot. PIN-kommandon kräver separat manuell bekräftelse.",
+        "title": "Connect Zigbee2MQTT",
+        "description": "Enter the MQTT base topic for your bridge, then open Nimly Access to add discovered locks.",
         "data": {
           "base_topic": "Zigbee2MQTT MQTT base topic"
         }
@@ -11,23 +11,27 @@
     },
     "error": {
       "invalid_base": "Invalid base topic"
+    },
+    "abort": {
+      "device_unavailable": "The lock is no longer in the bridge inventory.",
+      "already_configured": "This bridge or lock is already configured."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Tillträdesprofiler – Huvudentré",
-        "description": "Profilhantering och explicit PIN-test endast på Huvudentré.",
+        "title": "Access profiles",
+        "description": "Manage user slots for the selected lock.",
         "data": {
           "operation": "Åtgärd"
         }
       },
       "add": {
         "title": "Lägg till tillträdesprofil",
-        "description": "Koppla en befintlig användarplats till en profil. Plats 3 är observerad vid tidigare upplåsningar. Verifiera att vald plats verkligen tillhör rätt person.",
+        "description": "The app reserves an available PIN slot for this profile.",
         "data": {
           "name": "Profilnamn",
-          "slot": "Användarplats i Huvudentré (1–50)",
+          "slot": "User slot (1–50)",
           "category": "Typ av profil",
           "person_entity_id": "Koppla till Home Assistant-person (valfritt)"
         }
@@ -62,7 +66,7 @@
         }
       },
       "pin_add": {
-        "title": "Test: programmera PIN på Huvudentré",
+        "title": "Test programming a PIN on the selected lock",
         "description": "VARNING: Om kodplatsen används skrivs den över. Välj en plats du har kontrollerat. Skriv aldrig in din masterkod. PIN skickas via MQTT men lagras inte i integrationen. Kontrollera sedan sensorn PIN operation status och testa fysiskt med öppen dörr.",
         "data": {
           "slot": "PIN-plats (1-50)",
@@ -71,7 +75,7 @@
         }
       },
       "pin_delete": {
-        "title": "Test: radera PIN på Huvudentré",
+        "title": "Test clearing a PIN on the selected lock",
         "description": "Bara kodplatser som fått kvittens efter skapande med denna integration kan väljas. Verifiera borttagning fysiskt.",
         "data": {
           "slot": "Testplats",
@@ -80,7 +84,7 @@
       },
       "profile_pin_add": {
         "title": "Profil: skapa eller byt PIN",
-        "description": "Välj profil. Koden skickas till profilens plats i Huvudentré. OBS: Kan skriva över en befintlig kod. PIN lagras inte av integrationen. Bekräfta operationen i statussensorn och testa vid öppen dörr.",
+        "description": "Program the PIN in this profile’s slot on the selected lock. This can overwrite an existing PIN. Verify the operation with the status sensor and test at the open door.",
         "data": {
           "profile_id": "Tillträdesprofil / PIN-plats",
           "pin": "Ny PIN (4–8 siffror, utan inledande nolla)",
@@ -119,7 +123,8 @@
       "no_test_slots": "Inga testplatser med tidigare kvittens finns.",
       "no_managed_profiles": "Det finns inga verifierat hanterade profilkoder att återkalla.",
       "physical_access_remaining": "Finish removing this person’s tags and fingerprints in Nimly Access first.",
-      "revoke_pin_before_removing_profile": "Återkalla den hanterade PIN-koden innan du tar bort profilen."
+      "revoke_pin_before_removing_profile": "Återkalla den hanterade PIN-koden innan du tar bort profilen.",
+      "select_lock_in_panel": "Open Nimly Access and choose Add lock."
     }
   }
 }

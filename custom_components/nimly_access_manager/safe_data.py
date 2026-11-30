@@ -16,7 +16,7 @@ def filter_state(payload: object) -> dict:
             out[key] = value
     for key in STATUS:
         value = payload.get(key)
-        if key == "action" and value in ALLOWED_ACTIONS:
+        if key == "action" and isinstance(value, str) and value in ALLOWED_ACTIONS:
             out[key] = value
         elif key.endswith("source") or key == "action_source_name":
             if isinstance(value, str) and value in ALLOWED_SOURCES:
@@ -29,35 +29,16 @@ def filter_state(payload: object) -> dict:
                 out[key] = value
     return out
 
-def filter_devices(payload: object, names: set[str]) -> dict[str, dict]:
-    if not isinstance(payload, list):
-        return {}
-    found = {}
-    for dev in payload:
-        if not isinstance(dev, dict) or dev.get("friendly_name") not in names:
+def exposed_properties(exposes: list) -> list[str]:
+    """Collect converter property names, including nested composite features."""
+    keys = set()
+    for feature in exposes:
+        if not isinstance(feature, dict):
             continue
-        definition = dev.get("definition") or {}
-        if not isinstance(definition, dict):
-            definition = {}
-        exposes = definition.get("exposes") or []
-        exposed_keys = set()
-        def walk(node: object) -> None:
-            if isinstance(node, dict):
-                prop = node.get("property")
-                if isinstance(prop, str) and prop.isidentifier() and len(prop) < 100:
-                    exposed_keys.add(prop)
-                for child in node.get("features", []):
-                    walk(child)
-            elif isinstance(node, list):
-                for child in node:
-                    walk(child)
-        walk(exposes)
-        found[dev["friendly_name"]] = {
-            "model_id": str(dev.get("model_id") or "")[:80],
-            "model": str(definition.get("model") or "")[:80],
-            "vendor": str(definition.get("vendor") or "")[:80],
-            "supported": bool(dev.get("supported", False)),
-            "interview_state": str(dev.get("interview_state") or "")[:40],
-            "exposes": sorted(exposed_keys),
-        }
-    return found
+        prop = feature.get("property")
+        if isinstance(prop, str) and prop.isidentifier() and len(prop) < 100:
+            keys.add(prop)
+        children = feature.get("features")
+        if isinstance(children, list):
+            keys.update(exposed_properties(children))
+    return sorted(keys)

@@ -1,9 +1,11 @@
 """Live unlock history at the MQTT, storage and Home Assistant event boundaries."""
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from importlib import import_module
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,22 +15,30 @@ ROOT = Path(__file__).resolve().parents[1] / "custom_components/nimly_access_man
 def load_integration():
     spec = importlib.util.spec_from_file_location("history_test", ROOT / "__init__.py")
     integration = importlib.util.module_from_spec(spec)
-    mqtt = SimpleNamespace(async_wait_for_mqtt_client=AsyncMock(return_value=True), async_subscribe=AsyncMock())
+    mqtt = SimpleNamespace(async_wait_for_mqtt_client=AsyncMock(return_value=True), async_subscribe=AsyncMock(side_effect=lambda *args: Mock()), async_publish=AsyncMock())
+    passthrough = lambda func: func
+    class ConfigFlow:
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__()
+    config_entries = SimpleNamespace(ConfigEntry=object, ConfigFlow=ConfigFlow, OptionsFlow=object)
+    ws = SimpleNamespace(require_admin=passthrough, async_response=passthrough,
+                         websocket_command=lambda schema: passthrough)
     mock_modules = {
         "history_test": integration,
-        "history_test.websocket_api": SimpleNamespace(register=Mock()),
-        "homeassistant": SimpleNamespace(),
-        "homeassistant.helpers": SimpleNamespace(),
+        "voluptuous": Mock(),
+        "homeassistant": SimpleNamespace(config_entries=config_entries),
+        "homeassistant.helpers": SimpleNamespace(selector=Mock(), device_registry=Mock()),
         "homeassistant.helpers.event": SimpleNamespace(async_track_time_interval=Mock()),
         "homeassistant.helpers.storage": SimpleNamespace(Store=Mock()),
         "homeassistant.helpers.dispatcher": SimpleNamespace(async_dispatcher_send=Mock()),
-        "homeassistant.components": SimpleNamespace(mqtt=mqtt, panel_custom=Mock(), persistent_notification=Mock()),
+        "homeassistant.components": SimpleNamespace(mqtt=mqtt, websocket_api=ws, panel_custom=Mock(), persistent_notification=Mock()),
         "homeassistant.components.http": SimpleNamespace(StaticPathConfig=Mock()),
         "homeassistant.core": SimpleNamespace(callback=lambda f: f, HomeAssistant=object),
-        "homeassistant.config_entries": SimpleNamespace(ConfigEntry=object),
+        "homeassistant.config_entries": config_entries,
     }
     with patch.dict(sys.modules, mock_modules):
         spec.loader.exec_module(integration)
+        integration.config_flow = import_module("history_test.config_flow")
     return integration
 
 
@@ -37,7 +47,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.app = load_integration()
         self.store = Mock(async_load=AsyncMock(return_value=[]), async_save=AsyncMock())
         self.app.Store.return_value = self.store
-        self.entry = SimpleNamespace(data={}, entry_id="home", async_on_unload=Mock(), options={
+        self.entry = SimpleNamespace(data={}, domain=self.app.DOMAIN, entry_id="home", async_on_unload=Mock(), options={
             "profiles": [
                 {"id": "a", "name": "Anna", "slot": 11, "unlock_notify_target": "notify.mobile_app_test"},
                 {"id": "b", "name": "Bo", "slot": 12},
@@ -45,20 +55,141 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             "managed_slots": {"11": "a"},
             "fingerprint_credentials": [{"id": "f", "profile_id": "b", "slot": 11, "state": "verified"}],
         })
-        self.hass = SimpleNamespace(data={}, bus=Mock(), config_entries=SimpleNamespace(
+        self.entries = [self.entry]
+        self.hass = SimpleNamespace(data={}, bus=Mock(), async_create_task=asyncio.create_task, config_entries=SimpleNamespace(
+            async_entries=lambda domain: self.entries,
+            async_get_entry=lambda entry_id: next((e for e in self.entries if e.entry_id == entry_id), None),
             async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True),
-            async_update_entry=lambda entry, options: setattr(entry, "options", options),
+            async_update_entry=lambda entry, **fields: vars(entry).update(fields),
         ))
         await self.setup_entry()
 
     async def setup_entry(self):
         self.assertTrue(await self.app.async_setup_entry(self.hass, self.entry))
         self.runtime = self.hass.data[self.app.DOMAIN][self.entry.entry_id]
-        self.receive = dict((args[1], args[2]) for args, _ in self.app.mqtt.async_subscribe.call_args_list)[
-            "zigbee2mqtt/Huvudentré"]
+        self.bridge = self.subscription("bridge/devices")
+        self.front = {"ieee_address": "0x00000000000000aa", "friendly_name": "Huvudentré",
+                      "supported": True, "model_id": "NimlyCodePRO",
+                      "definition": {"exposes": [{"type": "lock"}, {"property": "pin_code"}]},
+                      "endpoints": {"11": {"clusters": {"input": ["closuresDoorLock"]}}}}
+        await self.advertise(self.front)
+        self.receive = self.subscription("Huvudentré")
+
+    def subscription(self, suffix):
+        return next(args[2] for args, _ in reversed(self.app.mqtt.async_subscribe.call_args_list)
+                    if args[1] == "zigbee2mqtt/" + suffix)
+
+    async def advertise(self, *devices):
+        self.bridge(SimpleNamespace(payload=json.dumps(devices), retain=True))
+        await asyncio.sleep(0)
+
 
     def send(self, retained=False, **payload):
         self.receive(SimpleNamespace(retain=retained, payload=json.dumps(payload)))
+
+    async def test_add_discovered_lock_and_keep_door_events_separate(self):
+        other = {**self.front, "friendly_name": "Garage", "ieee_address": "0x00000000000000bb"}
+        lamp = {**other, "friendly_name": "Lamp", "ieee_address": "0x00000000000000cc", "model_id": "Bulb"}
+        await self.advertise(lamp, self.front, other)
+        api = self.app.websocket_api
+        status = api._status(self.hass, self.entry)
+        self.assertEqual([d["friendly_name"] for d in status["available_devices"]], ["Garage"])
+        self.assertEqual([d["friendly_name"] for d in status["added_devices"]], ["Huvudentré"])
+        self.assertEqual(self.entry.data["ieee_address"], self.front["ieee_address"])
+        self.assertTrue(self.entry.data["legacy"])
+
+        async def init(domain, context, data):
+            self.assertEqual(context, {"source": "import"})
+            flow = self.app.config_flow.NimlyAccessManagerConfigFlow()
+            flow.hass = self.hass
+            flow.async_set_unique_id = AsyncMock()
+            flow._abort_if_unique_id_configured = Mock()
+            flow.async_create_entry = lambda **fields: {"type": "create_entry", **fields}
+            result = await flow.async_step_import(data)
+            flow.async_set_unique_id.assert_awaited_once_with("zigbee2mqtt/" + other["ieee_address"])
+            self.entries.append(SimpleNamespace(data=result["data"], domain=domain, options={},
+                                                async_on_unload=Mock(), entry_id="garage"))
+            return result
+        self.hass.config_entries.flow = SimpleNamespace(async_init=AsyncMock(side_effect=init))
+        conn = Mock()
+        add = {"id": 1, "entry_id": "home", "ieee_address": other["ieee_address"]}
+        await api.ws_device_add(self.hass, conn, add)
+        conn.send_result.assert_called_once_with(1, {"entry_id": "garage"})
+        await api.ws_device_add(self.hass, conn, add)
+        self.hass.config_entries.flow.async_init.assert_awaited_once()
+        self.assertEqual(api._status(self.hass, self.entry)["available_devices"], [])
+        await api.ws_device_add(self.hass, conn, {**add, "ieee_address": lamp["ieee_address"]})
+        conn.send_error.assert_called_once()
+        self.assertIsNone(api._entry(self.hass, {"entry_id": "missing"}))
+        self.assertIs(api._entry(self.hass, {}), self.entry)
+
+        garage = self.entries[-1]
+        await self.app.async_setup_entry(self.hass, garage)
+        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, other])))
+        await asyncio.sleep(0)
+        msg = SimpleNamespace(retain=False, payload=json.dumps({"action": "unlock", "action_user": 11,
+                                                                 "action_source_name": "keypad"}))
+        self.subscription("Garage")(msg)
+        self.receive(msg)
+        garage_event, home_event = [call.args[1] for call in self.hass.bus.async_fire.call_args_list]
+        self.assertEqual((garage_event["lock_id"], garage_event["entry_id"]), (other["ieee_address"], "garage"))
+        self.assertNotIn("profile_id", garage_event)
+        self.assertEqual((home_event["lock_id"], home_event["profile_name"]), ("huvudentre", "Anna"))
+        self.assertEqual(len(api._status(self.hass, garage)["unlock_history"]), 1)
+        self.assertEqual(len(api._status(self.hass, self.entry)["unlock_history"]), 1)
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_renamed_device_and_reused_name_never_retargets_writes(self):
+        renamed = {**self.front, "friendly_name": "Plan 1/Entré"}
+        replacement = {**self.front, "ieee_address": "0x00000000000000cc"}
+        await self.advertise(renamed, replacement)
+        self.assertEqual(self.entry.data["friendly_name"], renamed["friendly_name"])
+        self.send(action="unlock", action_source_name="keypad", action_user=11)
+        self.assertEqual(self.runtime["unlock_history"], [])
+        self.subscription("Plan 1/Entré")(SimpleNamespace(retain=False, payload='{"action":"unlock"}'))
+        self.assertEqual(self.runtime["unlock_history"][0]["lock_id"], "huvudentre")
+        self.assertIsNone(await self.app.submit(self.hass, self.entry, 11, "add", "1234", profile_id="a"))
+        self.assertEqual(self.app.mqtt.async_publish.await_args.args[1], "zigbee2mqtt/" + self.front["ieee_address"] + "/set")
+        await self.advertise(replacement)
+        self.assertEqual(self.runtime["lock"]["metadata"], {})
+        self.assertEqual(self.entry.data["ieee_address"], self.front["ieee_address"])
+        self.assertEqual(await self.app.submit(self.hass, self.entry, 11, "add", "1234", profile_id="a"), "unsupported")
+        self.app.mqtt.async_publish.assert_awaited_once()
+
+    def test_inventory_excludes_unrelated_ambiguous_and_disabled_devices(self):
+        def available(*rows):
+            return set(self.app.devices.inventory(list(rows)))
+        ieee = self.front["ieee_address"]
+        self.assertEqual(available(self.front), {ieee})
+        for overrides in ({"disabled": True}, {"supported": False}, {"friendly_name": "doors/+"},
+                          {"model_id": "Other"}, {"definition": {"exposes": [{"type":"switch"}]}}):
+            self.assertEqual(available({**self.front, **overrides}), set())
+        self.assertEqual(available(self.front, {**self.front, "ieee_address": "0x00000000000000ff"}), set())
+        self.assertEqual(available(self.front, {**self.front, "friendly_name": "Annat namn"}), set())
+        for eps in ({}, {"3":{"clusters":{"input":22}}}, {"11":self.front["endpoints"]["11"],
+                                                           "12":self.front["endpoints"]["11"]}):
+            self.assertIsNone(self.app.devices.inventory([{**self.front, "endpoints":eps}])[ieee]["door_endpoint"])
+
+    async def test_new_install_waits_for_explicit_selection(self):
+        root = SimpleNamespace(data={"base_topic":"house", "discovery_only":True}, options={},
+                               entry_id="bridge", async_on_unload=Mock())
+        self.entries = [root]
+        await self.app.async_setup_entry(self.hass, root)
+        before = self.app.mqtt.async_subscribe.await_count
+        status = self.app.websocket_api._status
+        self.assertFalse(status(self.hass, root)["inventory_received"])
+        self.assertEqual(status(self.hass, root)["added_devices"], [])
+        bridge = self.app.mqtt.async_subscribe.await_args.args[2]
+        code = {**self.front, "friendly_name": "Kitchen", "model_id": "NimlyCode"}
+        bridge(SimpleNamespace(payload=json.dumps([code])))
+        self.assertEqual(status(self.hass, root)["available_devices"][0]["friendly_name"], "Kitchen")
+        self.assertEqual(self.app.mqtt.async_subscribe.await_count, before)
+        self.assertEqual(status(self.hass, root)["locks"], [])
+        self.assertIsNone(self.app.websocket_api._entry(self.hass, {"entry_id":"bridge"}))
+        bridge(SimpleNamespace(payload="[]"))
+        self.assertTrue(status(self.hass, root)["inventory_received"])
+        self.assertEqual(status(self.hass, root)["available_devices"], [])
+        self.app.mqtt.async_publish.assert_not_awaited()
 
     def test_duplicate_retained_telemetry_and_snapshot(self):
         unlock = dict(action="unlock", action_source_name="keypad", action_user=11, last_used_pin_code="SECRET")

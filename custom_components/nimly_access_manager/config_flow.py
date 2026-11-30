@@ -1,4 +1,4 @@
-"""GUI profile manager and scoped PIN pilot for Huvudentré."""
+"""Configure Zigbee2MQTT discovery and profiles for individual locks."""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -6,7 +6,8 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
-from .const import DEFAULT_BASE_TOPIC, DOMAIN, TARGET_LOCK
+from .const import DEFAULT_BASE_TOPIC, DOMAIN
+from .devices import base_topic, configured_lock
 from .pin_ops import get_runtime, submit
 from .profiles import managed_status
 from .enrollment import profile_has_credentials
@@ -31,14 +32,32 @@ class NimlyAccessManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id("nimly_access_manager")
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
-                    title=f"Nimly Access Manager – {TARGET_LOCK} (read only)",
-                    data={"base_topic": base, "lock_names": [TARGET_LOCK]},
+                    title=f"Nimly Access Manager · {base}",
+                    data={"base_topic": base, "discovery_only": True},
                 )
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema({vol.Required("base_topic", default=DEFAULT_BASE_TOPIC): str}),
             errors=errors,
         )
+
+    async def async_step_import(self, user_input):
+        """Add a lock selected by an admin from the current bridge inventory."""
+        source = self.hass.config_entries.async_get_entry(user_input["entry_id"])
+        if source is None or source.domain != DOMAIN:
+            return self.async_abort(reason="device_unavailable")
+        base = base_topic(source)
+        ieee = user_input["ieee_address"]
+        await self.async_set_unique_id(f"{base}/{ieee}")
+        self._abort_if_unique_id_configured()
+        state = get_runtime(self.hass, source) or {}
+        device = state.get("inventory", {}).get(ieee)
+        if device is None:
+            return self.async_abort(reason="device_unavailable")
+        if configured_lock(self.hass.config_entries.async_entries(DOMAIN), base, device):
+            return self.async_abort(reason="already_configured")
+        return self.async_create_entry(title=device["friendly_name"], data={
+            "base_topic": base, "ieee_address": ieee, "friendly_name": device["friendly_name"], "model_id": device["model_id"]})
 
 
 class NimlyOptionsFlow(config_entries.OptionsFlow):
@@ -55,6 +74,8 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
         return self.async_create_entry(title="", data={**self.config_entry.options, "profiles": profiles})
 
     async def async_step_init(self, user_input=None):
+        if self.config_entry.data.get("discovery_only"):
+            return self.async_abort(reason="select_lock_in_panel")
         actions = {"add": "Lägg till profil", "pin_add": "Test: programmera PIN", "pin_delete": "Test: radera PIN"}
         if self._profiles():
             actions.update({"profile_pin_add": "Profil: skapa eller byt PIN", "profile_pin_delete": "Profil: återkalla PIN"})

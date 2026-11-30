@@ -42,7 +42,7 @@ class EnrollmentTests(unittest.TestCase):
         options, replacement = enroll.reserve(options, "rfid", self.person, "tag 2")
         self.assertEqual(replacement["slot"], row["slot"])
         options, _ = enroll.change(options, "rfid", replacement["id"], "ready", 1000)
-        options = enroll.observe_unlock(options, unlock(row["slot"]), 1001)
+        options = enroll.observe_unlock(options, unlock(row["slot"]), 1001, expected_lock_id="huvudentre")
         with self.assertRaises(ValueError):
             enroll.change(options, "rfid", replacement["id"], "release")
 
@@ -50,15 +50,15 @@ class EnrollmentTests(unittest.TestCase):
         method = "fingerprintsensor"
         options, row = enroll.reserve(self.options, method, self.person, "Vänster")
         event = unlock(row["slot"], method)
-        self.assertIsNone(enroll.observe_unlock(options, event))
+        self.assertIsNone(enroll.observe_unlock(options, event, expected_lock_id="huvudentre"))
         self.assertNotIn("profile_name", profiles.with_identity(event, options))
         options, _ = enroll.change(options, method, row["id"], "ready", 1000)
         for ev, when in (({**event, "action": "lock"}, 1001), ({**event, "lock_id": "groventre"}, 1001),
                          (unlock(row["slot"]), 1001), (unlock(15, method), 1002),
                          (event, 999), (event, 1121)):
-            result = enroll.observe_unlock(options, ev, when) or options
+            result = enroll.observe_unlock(options, ev, when, expected_lock_id="huvudentre") or options
             self.assertEqual(result["fingerprint_credentials"][0]["state"], "awaiting_unlock")
-        verified = enroll.observe_unlock(options, event, 1100)
+        verified = enroll.observe_unlock(options, event, 1100, expected_lock_id="huvudentre")
         self.assertEqual(profiles.with_identity(event, verified)["profile_name"], "Johan")
         intent = {**verified, "profile_delete_intent": {"profile_id": "p", "slot": 12}}
         self.assertEqual(cleanup.finish_profile_removal(intent, "p", 12), intent)
@@ -68,7 +68,7 @@ class EnrollmentTests(unittest.TestCase):
     def test_skip_legacy_and_observed_slots_and_persist_occupied(self):
         options = {**self.options, "rfid_credentials": [{"id": "old", "profile_id": "other",
                                                          "slot": 12, "state": "linked_unverified"}]}
-        options = enroll.observe_unlock(options, unlock(1))
+        options = enroll.observe_unlock(options, unlock(1), expected_lock_id="huvudentre")
         options, row = enroll.reserve(options, "rfid", self.person, "Nya nycklar")
         self.assertEqual(row["slot"], 2)
         options, replacement = enroll.change(options, "rfid", row["id"], "occupied")

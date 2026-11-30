@@ -1,8 +1,9 @@
-"""Read-only safe diagnostic entities for Huvudentré only."""
+"""Read-only diagnostics for each added lock."""
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from .const import DOMAIN, SIGNAL_UPDATE, TARGET_LOCK
+from .const import DOMAIN, SIGNAL_UPDATE
+from .devices import lock_name
 
 METRICS = (
     ("battery", "%"),
@@ -29,13 +30,15 @@ class NimlyDiagnosticSensor(SensorEntity):
     def __init__(self, entry, metric, unit):
         self._entry = entry
         self._metric = metric
-        self._attr_name = f"{TARGET_LOCK} {metric.replace('_', ' ')}"
-        self._attr_unique_id = f"{entry.entry_id}_{TARGET_LOCK}_{metric}"
+        self._attr_name = metric.replace("_", " ")
+        self._attr_device_info = {"identifiers": {(DOMAIN, entry.entry_id)}, "name": lock_name(entry)}
+        prefix = f"{entry.entry_id}_Huvudentré" if entry.data.get("legacy") else entry.entry_id
+        self._attr_unique_id = f"{prefix}_{metric}"
         self._attr_native_unit_of_measurement = unit
 
     @property
     def native_value(self):
-        lock = self.hass.data[DOMAIN][self._entry.entry_id][TARGET_LOCK]
+        lock = self.hass.data[DOMAIN][self._entry.entry_id]["lock"]
         if self._metric == "pin_operation_status":
             return self.hass.data[DOMAIN][self._entry.entry_id]["pin_status"]["state"]
         if self._metric == "profiles_summary":
@@ -44,7 +47,7 @@ class NimlyDiagnosticSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        lock = self.hass.data[DOMAIN][self._entry.entry_id][TARGET_LOCK]
+        lock = self.hass.data[DOMAIN][self._entry.entry_id]["lock"]
         if self._metric == "pin_operation_status":
             return dict(self.hass.data[DOMAIN][self._entry.entry_id]["pin_status"])
         if self._metric == "profiles_summary":

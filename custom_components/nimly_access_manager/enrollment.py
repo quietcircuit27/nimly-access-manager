@@ -74,10 +74,10 @@ def change(options, method, credential_id, operation, now=None):
     return {**options, key: [updated if r["id"] == credential_id else r for r in rows]}, updated
 
 
-def observe_unlock(options, event, now=None):
+def observe_unlock(options, event, now=None, *, expected_lock_id):
     """Called only for live, non-retained actions on the selected door."""
     method, slot = event["method"], event["user_slot"]
-    if (event.get("lock_id") != "huvudentre" or event["action"] != "unlock"
+    if (event.get("lock_id") != expected_lock_id or event["action"] != "unlock"
             or method not in REGISTER or type(slot) is not int or not 1 <= slot <= LIMIT[method]):
         return None
     matching = [r for r in held(options, method) if r["slot"] == slot]

@@ -12,7 +12,7 @@ from uuid import uuid4
 from homeassistant.components import mqtt
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .const import DOMAIN, SIGNAL_UPDATE, TARGET_LOCK
+from .const import DOMAIN, SIGNAL_UPDATE
 from .pin_inventory import drop_empty_note, put_empty_note
 from .profile_cleanup import finish_profile_removal
 
@@ -38,9 +38,9 @@ def get_runtime(hass, entry):
 def validate_target(runtime, slot: int, pin: str | None, kind: str) -> str | None:
     if runtime is None:
         return "not_ready"
-    lock = runtime[TARGET_LOCK]
+    lock = runtime["lock"]
     meta = lock["metadata"]
-    if meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
+    if not meta.get("ieee_address") or meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported") or "pin_code" not in meta.get("exposes", []):
         return "unsupported"
     if type(slot) is not int or not 1 <= slot <= 50:
         return "invalid_slot"
@@ -96,6 +96,8 @@ async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, prof
         return "finish_expiry_first"
     if job.get("state") == "failed_open" and not (kind == "delete" and job.get("slot") == slot and job.get("profile_id") == profile_id):
         return "revoke_failed_expiry_first"
+    if runtime and runtime["lock"]["metadata"].get("ieee_address") != entry.data.get("ieee_address"):
+        return "unsupported"
     error = validate_target(runtime, slot, pin, kind)
     if profile_id is not None:
         profile = next((p for p in entry.options.get("profiles", []) if p["id"] == profile_id and p["slot"] == slot), None)
@@ -121,7 +123,7 @@ async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, prof
     base = entry.data.get("base_topic", "zigbee2mqtt").strip("/")
     try:
         # Do not log payload; never retain access credentials in Mosquitto.
-        await mqtt.async_publish(hass, f"{base}/{TARGET_LOCK}/set",
+        await mqtt.async_publish(hass, f"{base}/{runtime['lock']['metadata']['ieee_address']}/set",
                                  json.dumps({"pin_code": data}, ensure_ascii=False),
                                  qos=0, retain=False)
     except Exception:  # Do not include exception text: may contain sensitive MQTT payload.

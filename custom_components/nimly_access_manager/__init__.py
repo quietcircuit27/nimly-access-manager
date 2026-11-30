@@ -1,4 +1,4 @@
-"""Guarded Huvudentré writes with read-only external multi-lock access modelling."""
+"""Discover Nimly devices and manage each selected lock independently."""
 import json
 from pathlib import Path
 import logging
@@ -16,8 +16,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, SIGNAL_UPDATE, TARGET_LOCK
-from .safe_data import filter_devices, filter_state
+from .const import DOMAIN, SIGNAL_UPDATE, LEGACY_EXTERNAL_LOCKS
+from .devices import async_watch_devices, lock_id, lock_name
+from .safe_data import filter_state
 from .events import HISTORY_LIMIT, append_unlock, normalized_event
 from .enrollment import observe_unlock
 from .profiles import with_identity
@@ -49,7 +50,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b1",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b2",
         require_admin=True,
     )
     return True
@@ -57,12 +58,22 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not await mqtt.async_wait_for_mqtt_client(hass):
         return False
-    # Ignore any old two-door setting from the previous 0.1 prototype.
-    # Hard lock the pilot to a single exact-friendly-name MQTT topic.
-    name = TARGET_LOCK
-    base = entry.data.get("base_topic", "zigbee2mqtt").strip("/")
+    state = {}
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = state
+
+    if entry.data.get("discovery_only"):
+        await async_watch_devices(hass, entry, state)
+        return True
+    if not entry.data.get("ieee_address") and not entry.data.get("legacy"):
+        notes = entry.options.get("external_access", {}).values()
+        external = {key: value for key, value in LEGACY_EXTERNAL_LOCKS.items()
+                    if any(isinstance(ids, list) and key in ids for ids in notes)}
+        hass.config_entries.async_update_entry(entry, data={
+            **entry.data, "legacy": True, "friendly_name": lock_name(entry), "external_locks": external})
+    event_lock_id = lock_id(entry)
+    alert_id = "nimly_expiry_attention" if entry.data.get("legacy") else f"nimly_expiry_attention_{entry.entry_id}"
     interrupted = dict(entry.options.get("pin_inflight") or {})
-    state = {name: {"telemetry": {}, "metadata": {}}, "pending": None, "blocked_operation": interrupted or None, "pin_status": ({"state": "uncertain_after_restart", "slot": interrupted.get("slot"), "kind": interrupted.get("kind")} if interrupted else {"state": "idle", "slot": None, "kind": None}), "test_slots": set(entry.options.get("test_slots", [])), "last_rfid_event": None}
+    state.update({"lock": {"telemetry": {}, "metadata": {}}, "pending": None, "blocked_operation": interrupted or None, "pin_status": ({"state": "uncertain_after_restart", "slot": interrupted.get("slot"), "kind": interrupted.get("kind")} if interrupted else {"state": "idle", "slot": None, "kind": None}), "test_slots": set(entry.options.get("test_slots", [])), "last_rfid_event": None})
     last_event = None  # (action, method, user_slot, monotonic time)
     store = _history_store(hass, entry)
     state["history_store"] = store
@@ -76,24 +87,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if job.get("state") == "uncertain":
         persistent_notification.async_create(
             hass,
-            "Automatisk PIN-radering för Huvudentré har **okänt resultat**. Koden kan fortfarande fungera. Kontrollera låset fysiskt och öppna Nimly Access. Inget kommando skickas om automatiskt.",
+            f"Automatisk PIN-radering för {lock_name(entry)} har **okänt resultat**. Koden kan fortfarande fungera. Kontrollera låset fysiskt och öppna Nimly Access. Inget kommando skickas om automatiskt.",
             "Nimly: kontrollera utgången kod",
-            "nimly_expiry_attention",
+            alert_id,
         )
     if job.get("state") == "uncertain" and not interrupted:
         state["expiry_hold"] = True
         state["pin_status"] = {"state": "expiry_uncertain", "slot": job.get("slot"), "kind": "delete"}
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = state
-
-    @callback
-    def receive_devices(msg) -> None:
-        try:
-            filtered = filter_devices(json.loads(msg.payload), {name})
-        except (ValueError, TypeError):
-            return
-        if name in filtered:
-            state[name]["metadata"] = filtered[name]
-            async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
 
     @callback
     def receive_state(msg) -> None:
@@ -104,7 +104,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             safe = filter_state(json.loads(msg.payload))
         except (ValueError, TypeError):
             return
-        state[name]["telemetry"].update(safe)
+        state["lock"]["telemetry"].update(safe)
         receipt = acknowledge(state, safe, retained=getattr(msg, "retain", False))
         if receipt is not None:
             # No PIN value is stored. A matched acknowledgement records the profile/slot binding.
@@ -132,8 +132,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 job["state"] = "confirmed"
                 job["confirmed_at"] = time()
                 new_options["expiry_job"] = job
-                persistent_notification.async_dismiss(hass, "nimly_expiry_attention")
-                hass.bus.async_fire("nimly_access_expiry_confirmed", {"lock_id": "huvudentre", "slot": job["slot"]})
+                persistent_notification.async_dismiss(hass, alert_id)
+                hass.bus.async_fire("nimly_access_expiry_confirmed", {"lock_id": event_lock_id, "slot": job["slot"]})
             hass.config_entries.async_update_entry(entry, options=new_options)
             if job.get("state") == "confirmed" and receipt == ("delete", job.get("slot")):
                 record(hass, entry, "acknowledged", slot=job.get("slot"))
@@ -142,7 +142,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # A retained MQTT action would be historical, not a new live event.
         if getattr(msg, "retain", False):
             return
-        event = normalized_event(safe)
+        event = normalized_event(safe, event_lock_id)
         if event is None:
             return
         signature = (event["action"], event["method"], event["user_slot"])
@@ -154,7 +154,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Read-only observation of a tag unlock; not a tag UID, no identity assumption.
             state["last_rfid_event"] = {"slot": event["user_slot"], "at": datetime.now(timezone.utc).isoformat()}
             async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
-        updated = observe_unlock(entry.options, event)
+        updated = observe_unlock(entry.options, event, expected_lock_id=event_lock_id)
         if updated is not None:
             hass.config_entries.async_update_entry(entry, options=updated)
         event = with_identity(event, entry.options)
@@ -163,15 +163,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             history = append_unlock(state["unlock_history"], event, at)
             state["unlock_history"] = history
             store.async_delay_save(lambda: history, 0)
-            event.update(at=at, entry_id=entry.entry_id)
+            event.update(at=at, entry_id=entry.entry_id, lock_name=lock_name(entry))
         hass.bus.async_fire("nimly_access_event", event)
 
-
-    callbacks = [
-        await mqtt.async_subscribe(hass, f"{base}/bridge/devices", receive_devices),
-        await mqtt.async_subscribe(hass, f"{base}/{name}", receive_state),
-    ]
-    entry.async_on_unload(lambda: [unsubscribe() for unsubscribe in callbacks])
 
     @callback
     def check_expiry(_now) -> None:
@@ -180,8 +174,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             record(hass, entry, "timeout" if state["pin_status"]["state"] == "uncertain_timeout" else "publish_uncertain", slot=job.get("slot"))
             hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": {**job, "state": "uncertain"}})
             state["expiry_hold"] = True
-            persistent_notification.async_create(hass, "Tidsstyrd PIN-radering på Huvudentré fick inget säkert svar. Koden kan fortfarande fungera. Verifiera fysiskt i Nimly Access.", "Nimly: återkallelse ej bekräftad", "nimly_expiry_attention")
-            hass.bus.async_fire("nimly_access_expiry_attention", {"lock_id": "huvudentre", "slot": job.get("slot"), "reason": "uncertain_timeout"})
+            persistent_notification.async_create(hass, f"Tidsstyrd PIN-radering på {lock_name(entry)} fick inget säkert svar. Koden kan fortfarande fungera. Verifiera fysiskt i Nimly Access.", "Nimly: återkallelse ej bekräftad", alert_id)
+            hass.bus.async_fire("nimly_access_expiry_attention", {"lock_id": event_lock_id, "slot": job.get("slot"), "reason": "uncertain_timeout"})
             async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
             return
         if not job_due(job):
@@ -194,7 +188,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             state["expiry_hold"] = True
             persistent_notification.async_create(hass,
                 "RFID-operation pågår när en tidsstyrd PIN ska återkallas. Automatisk återkallelse kan inte garanteras. Kontrollera båda manuellt.",
-                "Nimly: tidsstyrd återkallelse blockerad", "nimly_expiry_attention")
+                "Nimly: tidsstyrd återkallelse blockerad", alert_id)
             return
         # Persist a durable guard *before* scheduling the network operation.
         # Crash before publish => uncertain rather than accidentally retrying.
@@ -222,18 +216,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 current["error"] = "unexpected_error" if error == "unexpected_error" else error
                 hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": current})
             state["expiry_hold"] = True
-            persistent_notification.async_create(hass, "Tidsstyrd PIN-radering på Huvudentré kunde inte bekräftas. Koden kan fortfarande fungera. Kontrollera låset fysiskt.", "Nimly: återkallelse ej bekräftad", "nimly_expiry_attention")
-            hass.bus.async_fire("nimly_access_expiry_attention", {"lock_id": "huvudentre", "slot": job.get("slot"), "reason": "submit_error"})
+            persistent_notification.async_create(hass, f"Tidsstyrd PIN-radering på {lock_name(entry)} kunde inte bekräftas. Koden kan fortfarande fungera. Kontrollera låset fysiskt.", "Nimly: återkallelse ej bekräftad", alert_id)
+            hass.bus.async_fire("nimly_access_expiry_attention", {"lock_id": event_lock_id, "slot": job.get("slot"), "reason": "submit_error"})
             async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
         task = hass.async_create_task(dispatch())
         entry.async_on_unload(task.cancel)
 
+    await async_watch_devices(hass, entry, state, receive_state)
     entry.async_on_unload(async_track_time_interval(hass, check_expiry, timedelta(seconds=15)))
-    check_expiry(None)
+    if state["lock"]["metadata"]:
+        check_expiry(None)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if entry.data.get("discovery_only"):
+        hass.data[DOMAIN].pop(entry.entry_id)["unloading"] = True
+        return True
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if ok:
         state = hass.data[DOMAIN].pop(entry.entry_id)

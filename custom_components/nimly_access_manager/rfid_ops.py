@@ -1,4 +1,4 @@
-"""Guarded RFID bindings and one-shot clearRfidCode pilot for Huvudentre only.
+"""Guarded RFID bindings and one-shot revocation for the selected Code Pro.
 
 No RFID UID is stored, and publishing is NOT treated as a lock acknowledgement.
 """
@@ -7,7 +7,6 @@ import json
 from time import time
 from uuid import uuid4
 from homeassistant.components import mqtt
-from .const import TARGET_LOCK
 
 MIN_VERIFY_SECONDS = 120
 MAX_RFID_SLOT = 999
@@ -46,8 +45,10 @@ async def revoke(hass, entry, runtime, credential_id):
     item, error = can_revoke(hass, entry, runtime, credential_id)
     if error:
         return error
-    lock = runtime.get(TARGET_LOCK, {})
-    if lock.get("metadata", {}).get("model_id") != "NimlyCodePRO" or not lock.get("metadata", {}).get("supported"):
+    meta = runtime.get("lock", {}).get("metadata", {})
+    if (meta.get("model_id") != "NimlyCodePRO" or not meta.get("supported")
+            or not meta.get("ieee_address") or meta["ieee_address"] != entry.data.get("ieee_address")
+            or not meta.get("door_endpoint")):
         return "unsupported_lock"
     # Durable intent goes to HA config storage before the unacknowledged MQTT publication.
     operation = {"credential_id": item["id"], "slot": item["slot"],
@@ -55,7 +56,7 @@ async def revoke(hass, entry, runtime, credential_id):
     hass.config_entries.async_update_entry(entry, options={**entry.options, "rfid_operation": operation})
     base = entry.data.get("base_topic", "zigbee2mqtt").strip("/")
     # Address the same lock whose metadata was checked above, on its Door Lock endpoint.
-    topic = f"{base}/{TARGET_LOCK}/11/set"
+    topic = f"{base}/{meta['ieee_address']}/{meta['door_endpoint']}/set"
     payload = json.dumps({"command": {"cluster": "closuresDoorLock", "command": "clearRfidCode",
                                      "payload": {"userid": item["slot"]}}})
     try:
