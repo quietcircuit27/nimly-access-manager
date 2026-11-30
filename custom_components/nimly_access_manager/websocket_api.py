@@ -183,6 +183,9 @@ def ws_profile_save(hass, connection, msg):
         return
     profile_id = msg.get("profile_id")
     old = next((p for p in _profiles(entry) if p["id"] == profile_id), None)
+    if profile_id and not old and "entry_ids" not in msg:
+        connection.send_error(msg["id"], "not_found", "Användaren är inte tilldelad den här dörren.")
+        return
     if "slot" in msg and (not old or msg["slot"] != old["slot"]):
         connection.send_error(msg["id"], "slot_immutable", "Användarplatsen tilldelas av integrationen.")
         return
@@ -627,6 +630,9 @@ def ws_rfid_link(hass, connection, msg):
         return
     if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "operation_active", "Finish current operation first")
+        return
+    if entry.data.get("model_id") == "NimlyCode" and msg["slot"] < 3:
+        connection.send_error(msg["id"], "invalid_slot", "Användarbrickor på Nimly Code börjar på plats 003.")
         return
     opts, error = link_rfid(entry.options, msg["profile_id"], msg["slot"], msg["label"].strip())
     if error:

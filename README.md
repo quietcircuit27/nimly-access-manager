@@ -26,27 +26,32 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b2**
+Current packaged version: **1.0.0b3**
 
 ## Adding locks
 
-Open **Nimly Access → Lägg till lås**. Choose a Nimly lock from the configured
-Zigbee2MQTT bridge and select **Lägg till**. Switch between added doors using
-**Lås**. Each door has its own user slots, profiles, events and notification settings.
-The integration follows a selected device by its IEEE address when its MQTT name changes.
-Code Pro supports access management. Other discovered Nimly locks, including Code,
-show the state and unlock events reported by the converter.
+Open **Nimly Access → Lägg till lås** and select a lock that is paired with
+Zigbee2MQTT. The panel lists each person once. Use **+ Lägg till** for a new
+person or **Redigera användare och dörrar** on an existing profile. Select the
+doors and save. Each selected door reserves its own available slot. Open the
+person and use the controls on the relevant door to program a PIN or enroll a tag.
 
-On upgrade, the existing Huvudentré configuration, profiles and history stay together.
-Its first matching bridge inventory binds the existing entry to the Code Pro's IEEE
-address. Existing Groventré notes remain local to the original entry while the
-physical door is on Nimly Connect.
+Adding a door to a person sends no lock commands. Existing slots, credentials,
+schedules and history stay on their original door. People with the same display
+name keep separate identities. Removing access on one door preserves the
+person’s access on their other doors. Old Nimly Connect access notes remain
+local and never grant access to a newly discovered lock.
+
+Nimly Code and Code Pro support PIN setup when Zigbee2MQTT exposes PIN management.
+The panel waits for the selected door's matching acknowledgement. If it times
+out, use the physical verification flow. Both models support guided enrollment
+of a tag at the door. Fingerprint enrollment requires Code Pro.
 
 ## Unlock history and notifications
 
-Open **Nimly Access → Händelselogg** to expand the last 200 observed unlocks of the selected door. Select the heading again to collapse it.
+Open **Nimly Access → Händelselogg** to expand the last 200 observed unlocks across your doors. Select the heading again to collapse it.
 Each row shows the reception time in Home Assistant's time zone, the profile name at
-that time, the method and the reported user slot. Use the person filter to see one
+that time, the door, the method and the reported user slot. Use the person filter to see one
 user's unlocks. History survives restarts and upgrades.
 Unmatched slots and remote unlocks appear under **Okänd användare**. A PIN slot
 requires a confirmed owner. An RFID or fingerprint slot requires a matching

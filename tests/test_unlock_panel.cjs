@@ -129,7 +129,8 @@ test('profile sections keep independent open states across refreshes, profiles a
   const {panel} = setup();
   const profiles = [{id:'a', name:'Anna', slot:3}, {id:'b', name:'Bo', slot:4}];
   const status = {...panel.data, profiles};
-  panel._hass.callWS = async msg => ({...status, entry_id:msg.entry_id});
+  const garage = {...status, entry_id:'garage', lock_name:'Garage'};
+  panel._hass.callWS = async () => ({...status, doors:[status, garage]});
   panel.render = Panel.prototype.render;
   panel.refresh = Panel.prototype.refresh;
   panel.bindEvents = () => {};
@@ -141,31 +142,29 @@ test('profile sections keep independent open states across refreshes, profiles a
       sections.clear();
       for (const [, attrs, title] of html.matchAll(/<details\b([^>]*)><summary>([^<]+)<\/summary>/g)) {
         const key = attrs.match(/data-profile-section="([^"]+)"/)?.[1];
-        sections.set(title, {open:/\sopen\b/.test(attrs), dataset:{profileSection:key}});
+        sections.set(key?.split('/')[0] + ':' + title, {open:/\sopen\b/.test(attrs), dataset:{profileSection:key}});
       }
     }
   };
   const titles = ['Befintlig bricka', 'Tekniska detaljer', 'Avancerat – äldre PIN'];
-  const openStates = () => titles.map(title => sections.get(title).open);
-  await panel.selectLock('house');
+  const openStates = (door = 'house') => titles.map(title => sections.get(door + ':' + title).open);
+  await panel.refresh();
   panel.toggleProfile('a');
   assert.deepEqual(openStates(), [false, false, false]);
-  for (const title of titles) sections.get(title).open = true;
+  for (const title of titles) sections.get('house:' + title).open = true;
   await panel.refresh();
   assert.deepEqual(openStates(), [true, true, true]);
-  sections.get('Befintlig bricka').open = false;
+  sections.get('house:Befintlig bricka').open = false;
   await panel.refresh();
   assert.deepEqual(openStates(), [false, true, true]);
   panel.toggleProfile('b');
   assert.deepEqual(openStates(), [false, false, false]);
   panel.toggleProfile('a');
   assert.deepEqual(openStates(), [false, true, true]);
-  await panel.selectLock('garage');
-  panel.toggleProfile('a');
-  assert.deepEqual(openStates(), [false, false, false]);
+  assert.deepEqual(openStates('garage'), [false, false, false]);
 });
 
-test('adding a discovered lock opens its entry and ignores an older pending status', async () => {
+test('adding a discovered lock refreshes the shared overview and ignores older pending status', async () => {
   const {panel} = setup();
   const old = panel.data;
   panel.selectedEntryId = old.entry_id;
@@ -175,17 +174,49 @@ test('adding a discovered lock opens its entry and ignores an older pending stat
   panel._hass.callWS = async msg => {
     calls.push({...msg});
     if (msg.type.endsWith('/device_add')) return {entry_id:'second'};
-    if (msg.entry_id === old.entry_id) return new Promise(resolve => { finishOld = resolve; });
-    return {...old, entry_id:'second', lock_name:'Garage'};
+    if (calls.length === 1) return new Promise(resolve => { finishOld = resolve; });
+    return {...old, doors:[old, {...old, entry_id:'second', lock_name:'Garage'}]};
   };
   const earlier = panel.refresh();
-  await panel.addDevice('0x00000000000000bb');
-  finishOld(old);
+  await panel.addDevice('0x00000000000000bb', 'house');
+  finishOld({...old, doors:[old]});
   await earlier;
-  assert.equal(panel.data.entry_id, 'second');
+  assert.deepEqual(panel.doors.map(d => d.entry_id), ['house', 'second']);
+  assert.equal(panel.data.entry_id, 'house');
   assert.deepEqual(calls, [
-    {type:'nimly_access_manager/status', entry_id:'house'},
+    {type:'nimly_access_manager/status', overview:true},
     {type:'nimly_access_manager/device_add', entry_id:'house', ieee_address:'0x00000000000000bb'},
-    {type:'nimly_access_manager/status', entry_id:'second'}
+    {type:'nimly_access_manager/status', overview:true}
   ]);
+});
+
+test('one user tile shows both doors and the editor submits one identity with both assignments', () => {
+  const {panel} = setup();
+  const anna = {id:'a', name:'Anna', category:'family', slot:3, managed:true};
+  const front = {...panel.data, model:'NimlyCodePRO', supported:true, supports_pin:true, profiles:[anna]};
+  const back = {...front, entry_id:'back', lock_name:'Groventré', model:'NimlyCode', profiles:[{...anna,slot:5}]};
+  panel.data = front;
+  panel.overview = {doors:[front, back]};
+  panel.expandedProfileId = 'a';
+  panel.bindEvents = () => {};
+  panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
+  Panel.prototype.render.call(panel);
+  const html = panel.shadowRoot.innerHTML;
+  assert.equal((html.match(/class="person-name">Anna/g) || []).length, 1);
+  assert.match(html, /2 lås · PIN/);
+  assert.doesNotMatch(html, /data-lock-select/);
+  assert.equal((html.match(/data-new-method="fingerprintsensor"/g) || []).length, 1);
+  panel.openEditor('a');
+  assert.equal((panel.renderDialog().match(/checked disabled/g) || []).length, 2);
+  back.profiles = [];
+  panel.openEditor('a', 'back');
+  assert.match(panel.renderDialog(), /value="back" checked>/);
+  const fields = {'#profile-name':'Anna', '#profile-category':'family'};
+  panel.shadowRoot.querySelector = key => ({value:fields[key] || ''});
+  panel.shadowRoot.querySelectorAll = () => [{value:'house'}, {value:'back'}];
+  let command;
+  panel.run = msg => { command = msg; };
+  panel.saveProfile();
+  assert.equal(command.profile_id, 'a');
+  assert.equal(command.entry_ids.join(','), 'house,back');
 });

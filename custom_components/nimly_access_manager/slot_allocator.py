@@ -34,4 +34,6 @@ def occupied_slots(options: dict, runtime: dict | None = None) -> set[int]:
 def allocate_slot(category: str, options: dict, runtime: dict | None = None) -> int | None:
     """First unassigned locally-known slot; NOT proof physical slot is empty."""
     used = occupied_slots(options, runtime)
-    return next((slot for slot in SLOT_RANGES.get(category, ()) if slot not in used), None)
+    count = (runtime or {}).get("lock", {}).get("telemetry", {}).get("num_pin_users")
+    limit = count if type(count) is int and count > 0 else 50
+    return next((slot for slot in SLOT_RANGES.get(category, ()) if slot <= limit and slot not in used), None)

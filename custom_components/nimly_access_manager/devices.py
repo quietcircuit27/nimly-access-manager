@@ -28,7 +28,7 @@ def lock_id(entry):
 
 def supports_pin(metadata):
     return (metadata.get("model_id") in ("NimlyCode", "NimlyCodePRO") and bool(metadata.get("supported"))
-            and "pin_code" in metadata.get("exposes", ()))
+            and metadata.get("writable_pin", False))
 
 
 def door_endpoint(endpoints):
@@ -75,6 +75,8 @@ def inventory(payload):
             "vendor": str(definition.get("vendor") or "")[:80], "supported": True,
             "interview_state": str(row.get("interview_state") or "")[:40],
             "exposes": exposed_properties(exposes), "door_endpoint": door_endpoint(row.get("endpoints")),
+            "writable_pin": any(isinstance(e, dict) and e.get("property") == "pin_code"
+                                and type(e.get("access")) is int and e["access"] & 2 for e in exposes),
         }
     return devices
 

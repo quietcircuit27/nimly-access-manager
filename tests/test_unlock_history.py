@@ -70,7 +70,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.bridge = self.subscription("bridge/devices")
         self.front = {"ieee_address": "0x00000000000000aa", "friendly_name": "Huvudentré",
                       "supported": True, "model_id": "NimlyCodePRO",
-                      "definition": {"exposes": [{"type": "lock"}, {"property": "pin_code"}]},
+                      "definition": {"exposes": [{"type": "lock"}, {"property": "pin_code", "access": 7}]},
                       "endpoints": {"11": {"clusters": {"input": ["closuresDoorLock"]}}}}
         await self.advertise(self.front)
         self.receive = self.subscription("Huvudentré")
@@ -137,6 +137,75 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((home_event["lock_id"], home_event["profile_name"]), ("huvudentre", "Anna"))
         self.assertEqual(len(api._status(self.hass, garage)["unlock_history"]), 1)
         self.assertEqual(len(api._status(self.hass, self.entry)["unlock_history"]), 1)
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_one_person_on_two_doors_keeps_independent_slots_and_receipts(self):
+        garage = SimpleNamespace(domain=self.app.DOMAIN, entry_id="garage", title="Groventré",
+                                 async_on_unload=Mock(), options={"test_slots": [3]},
+                                 data={"ieee_address": "0x00000000000000bb", "model_id": "NimlyCode",
+                                       "friendly_name": "Groventré"})
+        self.entries.append(garage)
+        await self.app.async_setup_entry(self.hass, garage)
+        device = {**self.front, **garage.data}
+        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, device])))
+        await asyncio.sleep(0)
+        api = self.app.websocket_api
+        conn = Mock()
+        edit = {"id": 1, "entry_id": "home", "entry_ids": ["garage", "home"], "profile_id": "a",
+                "name": "Anna", "category": "family"}
+        api.ws_profile_save(self.hass, conn, edit)
+        self.assertEqual(conn.send_result.call_args.args[1]["slots"], {"home": 11, "garage": 4})
+        api.ws_profile_save(self.hass, conn, {**edit, "entry_id": "garage", "name": "Anna A"})
+        for entry in self.entries:
+            matches = [p for p in entry.options["profiles"] if p["id"] == "a"]
+            self.assertEqual([p["name"] for p in matches], ["Anna A"])
+        self.assertEqual(self.entry.options["profiles"][0]["unlock_notify_target"], "notify.mobile_app_test")
+        self.app.mqtt.async_publish.assert_not_awaited()
+        api.ws_status(self.hass, conn, {"id": 2, "overview": True})
+        self.assertEqual([d["entry_id"] for d in conn.send_result.call_args.args[1]["doors"]], ["home", "garage"])
+        await api.ws_pin_submit(self.hass, conn, {"id": 3, "entry_id": "garage", "profile_id": "a",
+                                                  "operation": "add", "confirm": True, "pin": "4821"})
+        topic, payload = self.app.mqtt.async_publish.await_args.args[1:3]
+        self.assertEqual(topic, f"zigbee2mqtt/{garage.data['ieee_address']}/set")
+        self.assertEqual(json.loads(payload)["pin_code"]["user"], 4)
+        self.send(action="pin_code_added", action_user=4)
+        self.assertNotIn("managed_slots", garage.options)
+        receive = self.subscription("Groventré")
+        receive(SimpleNamespace(retain=False, payload='{"action":"pin_code_added","action_user":4}'))
+        self.assertEqual(garage.options["managed_slots"], {"4": "a"})
+        self.assertEqual(self.entry.options["managed_slots"], {"11": "a"})
+        receive(SimpleNamespace(retain=False, payload='{"action":"unlock","action_user":4,"action_source_name":"keypad"}'))
+        self.assertEqual(api._status(self.hass, garage)["unlock_history"][0]["profile_name"], "Anna A")
+        self.assertEqual(api._status(self.hass, self.entry)["unlock_history"], [])
+        enroll = {"id": 4, "entry_id": "garage", "profile_id": "a", "label": "Bricka"}
+        api.ws_enroll(self.hass, conn, {**enroll, "method": "rfid"})
+        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 4)
+        conn.send_error.assert_not_called()
+        api.ws_enroll(self.hass, conn, {**enroll, "method": "fingerprintsensor"})
+        self.assertEqual(conn.send_error.call_args.args[1], "unsupported_lock")
+        read_only = {**device, "definition": {"exposes": [{"type": "lock"}, {"property": "pin_code", "access": 1}]}}
+        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, read_only])))
+        self.assertFalse(api._status(self.hass, garage)["supports_pin"])
+        self.assertEqual(await self.app.submit(self.hass, garage, 4, "add", "4821", profile_id="a"), "unsupported")
+        self.app.mqtt.async_publish.assert_awaited_once()
+
+    def test_create_across_doors_validates_all_slots_before_saving(self):
+        full = SimpleNamespace(domain=self.app.DOMAIN, entry_id="second", title="Groventré",
+                               data={"model_id": "NimlyCode"}, options={"test_slots": list(range(3, 30))})
+        self.entries.append(full)
+        api = self.app.websocket_api
+        conn = Mock()
+        create = {"id": 1, "entry_id": "home", "entry_ids": ["home", "second"], "name": "Bo", "category": "family"}
+        before = list(self.entry.options["profiles"])
+        api.ws_profile_save(self.hass, conn, create)
+        self.assertEqual(conn.send_error.call_args.args[1], "no_free_slots")
+        self.assertEqual(self.entry.options["profiles"], before)
+        full.options = {}
+        api.ws_profile_save(self.hass, conn, create)
+        new_id = conn.send_result.call_args.args[1]["profile_id"]
+        self.assertNotIn(new_id, [p["id"] for p in before])
+        self.assertEqual(self.entry.options["profiles"][-1]["id"], new_id)
+        self.assertEqual(full.options["profiles"][0]["id"], new_id)
         self.app.mqtt.async_publish.assert_not_awaited()
 
     async def test_renamed_device_and_reused_name_never_retargets_writes(self):

@@ -5,13 +5,15 @@ description: Använd vid arbete i Home Assistant-integrationen Nimly Access Mana
 
 # Nimly Access Manager
 
-## Hitta och lägga till lås
+## Dela en användare mellan dörrar
 
 Utgå från `devices.py` och `config_flow.py` i `custom_components/nimly_access_manager/`. Läs Zigbee2MQTT:s enhetslista på `<base_topic>/bridge/devices`. Det sparade MQTT-meddelandet kan komma direkt vid prenumeration. Enhetslistan visar vilka lås som går att lägga till. Upplåsningar kommer på låsets eget ämne.
 
-Visa aktiverade, stödda Nimly-enheter som exponerar typen `lock`. Användaren väljer **Nimly Access → Lägg till lås** och växlar sedan dörr med **Lås**. Identifiera dörren med basämne och IEEE-adress. Följ ändringar av `friendly_name` för visning och prenumeration. Om namnet återanvänds av ett annat lås ska den ursprungliga dörrens kommandon och händelser fortfarande höra till rätt IEEE-adress.
+Visa aktiverade, stödda Nimly-enheter som exponerar typen `lock`. **Lägg till lås** kopplar en upptäckt dörr till panelen. Identifiera dörren med basämne och IEEE-adress och följ ändringar av `friendly_name` för visning och prenumeration.
 
-Håll profiler, användarplatser, historik och notisinställningar knutna till dörrens konfigurationspost. Vid uppgradering ska Huvudentré behålla sin post och sitt historiska händelse-ID `huvudentre`. Huvudentré är projektets Code Pro-testlås. Groventré används dagligen på Nimly Connects separata nät och ska förbli parad där. Stäm av modellstödet innan du ändrar åtkomstfunktioner. För Nimly Code visar integrationen låsstatus och rapporterade upplåsningar. Åtkomsthanteringen gäller Code Pro.
+Utgå från användaren på startsidan. **Redigera användare och dörrar** kan tilldela samma profil-ID till flera konfigurationsposter. I `people.py` valideras alla valda dörrar innan användarplatser sparas. Behåll befintliga platsnummer och slå aldrig ihop personer enbart utifrån visningsnamn. Namn, kategori och HA-person följer identiteten. PIN, brickor, fingeravtryck, scheman, kvittenser och notismottagare hör till respektive dörr. En reserverad plats ger i sig ingen fungerande kod.
+
+Huvudentré är ett Code Pro och Groventré har lagts till via Zigbee2MQTT. Äldre lokala Nimly Connect-anteckningar är inte bevis för behörighet på det tillagda låset. Bevara historik och händelse-ID vid uppgradering. Kontrollera rätten att programmera PIN mot aktuell metadata för Code och Code Pro. Båda har brickor. Fingeravtryck och den verifierade fjärraderingen av RFID gäller Code Pro.
 
 ## Tilldela användarplats före registrering
 
@@ -25,7 +27,7 @@ PIN kan provisioneras från appen. Fjärradering av RFID har verifierats fysiskt
 
 Använd de aktuella fälten `action`, `action_source_name` och `action_user`. Förkasta återspelade MQTT-meddelanden och dubbletter. Äldre `last_*`-värden kan följa med en ny statusrapport. Koppla personen via bekräftat ägarskap för rätt dörr, metod och plats. Visa **Okänd användare** vid osäker träff.
 
-Loggen rymmer de senaste 200 upplåsningarna per dörr. Spara profilnamnet som gällde då och visa mottagningstiden i Home Assistants tidszon. Håll loggen infälld från början och bevara användarens val vid filtrering och paneluppdatering. Utelämna PIN-värden, råa MQTT-meddelanden och biometriska uppgifter ur historik och notiser. **Ändra notis** styr mottagaren per profil. Automationen ska bara avisera vid en identifierad upplåsning för den valda dörren och profilen.
+Historik sparas per dörr och panelen samlar de 200 senaste upplåsningarna med dörrnamn. Spara profilnamnet som gällde då och visa mottagningstiden i Home Assistants tidszon. Håll loggen infälld från början och bevara användarens val vid filtrering och paneluppdatering. Utelämna PIN-värden, råa MQTT-meddelanden och biometriska uppgifter ur historik och notiser. **Ändra notis** styr mottagaren för användaren på dörren där åtgärden öppnades. Automationen ska bara avisera vid en identifierad upplåsning för den valda dörren och profilen.
 
 ## Verifiera ändringar
 
