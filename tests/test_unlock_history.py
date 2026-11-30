@@ -62,6 +62,12 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True),
             async_update_entry=lambda entry, **fields: vars(entry).update(fields),
         ))
+        self.person_store = Mock(async_load=AsyncMock(), async_save=AsyncMock())
+        self.person_store.async_load.return_value = None
+        def persist(rows):
+            self.person_store.async_load.return_value = json.loads(json.dumps(rows))
+        self.person_store.async_save.side_effect = persist
+        await self.app.setup_people(self.hass, self.person_store)
         await self.setup_entry()
 
     async def setup_entry(self):
@@ -139,7 +145,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(api._status(self.hass, self.entry)["unlock_history"]), 1)
         self.app.mqtt.async_publish.assert_not_awaited()
 
-    async def test_one_person_on_two_doors_keeps_independent_slots_and_receipts(self):
+    async def test_existing_person_programs_second_door_with_same_id_and_separate_receipts(self):
         garage = SimpleNamespace(domain=self.app.DOMAIN, entry_id="garage", title="Groventré",
                                  async_on_unload=Mock(), options={"test_slots": [3]},
                                  data={"ieee_address": "0x00000000000000bb", "model_id": "NimlyCode",
@@ -151,15 +157,12 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         api = self.app.websocket_api
         conn = Mock()
-        edit = {"id": 1, "entry_id": "home", "entry_ids": ["garage", "home"], "profile_id": "a",
-                "name": "Anna", "category": "family"}
-        api.ws_profile_save(self.hass, conn, edit)
-        self.assertEqual(conn.send_result.call_args.args[1]["slots"], {"home": 11, "garage": 4})
-        api.ws_profile_save(self.hass, conn, {**edit, "entry_id": "garage", "name": "Anna A"})
-        for entry in self.entries:
-            matches = [p for p in entry.options["profiles"] if p["id"] == "a"]
-            self.assertEqual([p["name"] for p in matches], ["Anna A"])
-        self.assertEqual(self.entry.options["profiles"][0]["unlock_notify_target"], "notify.mobile_app_test")
+        edit = {"id": 1, "profile_id": "a", "name": "Anna A", "category": "family"}
+        await api.ws_profile_save(self.hass, conn, edit)
+        self.assertEqual(conn.send_result.call_args.args[1], {"profile_id": "a", "user_id": 11})
+        self.assertNotIn("door_access", garage.options)
+        self.assertEqual(self.entry.options["door_access"][0], {"id":"a", "slot":11, "unlock_notify_target":"notify.mobile_app_test"})
+        self.assertEqual(api._status(self.hass, self.entry)["profiles"][0]["name"], "Anna A")
         self.app.mqtt.async_publish.assert_not_awaited()
         api.ws_status(self.hass, conn, {"id": 2, "overview": True})
         self.assertEqual([d["entry_id"] for d in conn.send_result.call_args.args[1]["doors"]], ["home", "garage"])
@@ -167,46 +170,112 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
                                                   "operation": "add", "confirm": True, "pin": "4821"})
         topic, payload = self.app.mqtt.async_publish.await_args.args[1:3]
         self.assertEqual(topic, f"zigbee2mqtt/{garage.data['ieee_address']}/set")
-        self.assertEqual(json.loads(payload)["pin_code"]["user"], 4)
-        self.send(action="pin_code_added", action_user=4)
+        self.assertEqual(json.loads(payload)["pin_code"]["user"], 11)
+        self.send(action="pin_code_added", action_user=11)
         self.assertNotIn("managed_slots", garage.options)
         receive = self.subscription("Groventré")
-        receive(SimpleNamespace(retain=False, payload='{"action":"pin_code_added","action_user":4}'))
-        self.assertEqual(garage.options["managed_slots"], {"4": "a"})
+        receive(SimpleNamespace(retain=False, payload='{"action":"pin_code_added","action_user":11}'))
+        self.assertEqual(garage.options["managed_slots"], {"11": "a"})
         self.assertEqual(self.entry.options["managed_slots"], {"11": "a"})
-        receive(SimpleNamespace(retain=False, payload='{"action":"unlock","action_user":4,"action_source_name":"keypad"}'))
+        receive(SimpleNamespace(retain=False, payload='{"action":"unlock","action_user":11,"action_source_name":"keypad"}'))
         self.assertEqual(api._status(self.hass, garage)["unlock_history"][0]["profile_name"], "Anna A")
         self.assertEqual(api._status(self.hass, self.entry)["unlock_history"], [])
         enroll = {"id": 4, "entry_id": "garage", "profile_id": "a", "label": "Bricka"}
         api.ws_enroll(self.hass, conn, {**enroll, "method": "rfid"})
-        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 4)
+        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 11)
         conn.send_error.assert_not_called()
         api.ws_enroll(self.hass, conn, {**enroll, "method": "fingerprintsensor"})
         self.assertEqual(conn.send_error.call_args.args[1], "unsupported_lock")
         read_only = {**device, "definition": {"exposes": [{"type": "lock"}, {"property": "pin_code", "access": 1}]}}
         self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, read_only])))
         self.assertFalse(api._status(self.hass, garage)["supports_pin"])
-        self.assertEqual(await self.app.submit(self.hass, garage, 4, "add", "4821", profile_id="a"), "unsupported")
+        self.assertEqual(await self.app.submit(self.hass, garage, 11, "add", "4821", profile_id="a"), "unsupported")
         self.app.mqtt.async_publish.assert_awaited_once()
 
-    def test_create_across_doors_validates_all_slots_before_saving(self):
-        full = SimpleNamespace(domain=self.app.DOMAIN, entry_id="second", title="Groventré",
-                               data={"model_id": "NimlyCode"}, options={"test_slots": list(range(3, 30))})
-        self.entries.append(full)
+    async def test_directory_reserves_ids_without_doors_and_survives_restart(self):
+        api = self.app.websocket_api
+        self.entries = []
+        create = {"id": 1, "name": "Bo", "category": "family"}
+        first, second = Mock(), Mock()
+        await asyncio.gather(api.ws_profile_save(self.hass, first, create), api.ws_profile_save(self.hass, second, create))
+        a, b = [c.send_result.call_args.args[1] for c in (first, second)]
+        self.assertEqual({a["user_id"], b["user_id"]}, {3, 4})
+        self.assertNotEqual(a["profile_id"], b["profile_id"])
+        await self.app.setup_people(self.hass, self.person_store)
+        self.assertEqual(api.people(self.hass)[a["profile_id"]]["user_id"], a["user_id"])
+        await api.ws_person_remove(self.hass, first, {"id":2, "profile_id":a["profile_id"], "confirm":True})
+        self.assertNotIn(a["profile_id"], api.people(self.hass))
+        self.assertIn(b["profile_id"], api.people(self.hass))
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_migration_preserves_different_legacy_slots_and_refuses_conflicts(self):
+        api = self.app.websocket_api
+        self.entry.options["profiles"] = [{"id":"a", "name":"Anna", "slot":11}]
+        self.entry.data["legacy"] = True
+        other = SimpleNamespace(entry_id="back", data={}, options={"profiles":[
+            {"id":"a", "name":"Anna", "slot":5}, {"id":"c", "name":"Anna", "slot":11}]})
+        self.entries.append(other)
+        await self.app.setup_people(self.hass, self.person_store)
+        directory = api.people(self.hass)
+        self.assertEqual(directory["a"]["user_id"], 11)
+        self.assertNotEqual(directory["c"]["user_id"], 11)
+        self.assertEqual(api.credential_target(self.hass, other, "a")["slot"], 5)
+        self.assertEqual(api.credential_target(self.hass, other, "c")["slot"], 11)
+        await self.app.setup_people(self.hass, self.person_store)
+        self.assertEqual(directory, api.people(self.hass))
+        self.assertEqual(await self.app.submit(self.hass, self.entry, 11, "add", "4321"), "slot_taken")
+        other.options["test_slots"] = [12]
+        with self.assertRaisesRegex(api.PersonError, "upptagen"):
+            api.credential_target(self.hass, other, "b", allow_new=True)
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_tag_on_new_door_does_not_claim_or_clear_a_pin(self):
+        api = self.app.websocket_api
+        self.entry.options["door_access"] = [ref for ref in self.entry.options["door_access"] if ref["id"] != "b"]
+        self.entry.options["fingerprint_credentials"] = []
+        self.entry.options["test_slots"] = [12]
+        msg = {"id": 1, "entry_id":"home", "profile_id":"b", "method":"rfid", "label":"Nyckelring"}
+        conn = Mock()
+        api.ws_enroll(self.hass, conn, msg)
+        tag = conn.send_result.call_args.args[1]
+        profile = next(p for p in api._status(self.hass, self.entry)["profiles"] if p["id"] == "b")
+        self.assertFalse(profile["pin_assigned"])
+        self.assertEqual(tag["slot"], 12)
+        await api.ws_pin_submit(self.hass, conn, {**msg, "operation":"add", "confirm":True, "pin":"4321"})
+        self.assertEqual(conn.send_error.call_args.args[1], "slot_taken")
+        api.ws_enrollment_change(self.hass, conn, {**msg, "credential_id":tag["id"], "operation":"release", "confirm_slot_empty":True})
+        await api.ws_profile_delete(self.hass, conn, {**msg, "confirm":True, "confirm_slot_owner":True})
+        self.assertFalse(conn.send_result.call_args.args[1]["submitted"])
+        self.assertEqual(self.entry.options["test_slots"], [12])
+        self.assertEqual(api.people(self.hass)["b"]["user_id"], 12)
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_failed_migration_leaves_legacy_profiles_for_retry(self):
+        legacy = {"id":"d", "slot":15, "name":"Hilda"}
+        entry = SimpleNamespace(entry_id="new", data={}, options={"profiles":[legacy]})
+        self.entries.append(entry)
+        store = Mock(async_load=AsyncMock(return_value=self.person_store.async_load.return_value),
+                     async_save=AsyncMock(side_effect=OSError))
+        with self.assertRaises(OSError):
+            await self.app.setup_people(self.hass, store)
+        self.assertEqual(entry.options, {"profiles":[legacy]})
+        await self.app.setup_people(self.hass, self.person_store)
+        self.assertEqual(entry.options, {"door_access":[{"id":"d", "slot":15}]})
+        self.assertEqual(self.app.websocket_api.people(self.hass)["d"]["user_id"], 15)
+
+    async def test_last_door_removal_preserves_identity_and_id_reservation(self):
         api = self.app.websocket_api
         conn = Mock()
-        create = {"id": 1, "entry_id": "home", "entry_ids": ["home", "second"], "name": "Bo", "category": "family"}
-        before = list(self.entry.options["profiles"])
-        api.ws_profile_save(self.hass, conn, create)
-        self.assertEqual(conn.send_error.call_args.args[1], "no_free_slots")
-        self.assertEqual(self.entry.options["profiles"], before)
-        full.options = {}
-        api.ws_profile_save(self.hass, conn, create)
-        new_id = conn.send_result.call_args.args[1]["profile_id"]
-        self.assertNotIn(new_id, [p["id"] for p in before])
-        self.assertEqual(self.entry.options["profiles"][-1]["id"], new_id)
-        self.assertEqual(full.options["profiles"][0]["id"], new_id)
-        self.app.mqtt.async_publish.assert_not_awaited()
+        msg = {"id":1, "profile_id":"a", "confirm":True, "confirm_slot_owner":True, "entry_id":"home"}
+        await api.ws_person_remove(self.hass, conn, msg)
+        self.assertEqual(conn.send_error.call_args.args[1], "access_remaining")
+        await api.ws_profile_delete(self.hass, conn, msg)
+        self.assertEqual(self.entry.options["door_access"][0]["id"], "a")
+        self.send(action="pin_code_deleted", action_user=11)
+        self.assertFalse(any(ref["id"] == "a" for ref in self.entry.options["door_access"]))
+        await self.app.setup_people(self.hass, self.person_store)
+        self.assertEqual(api.people(self.hass)["a"]["user_id"], 11)
+        self.assertEqual(await self.app.submit(self.hass, self.entry, 11, "add", "4321"), "slot_taken")
 
     async def test_renamed_device_and_reused_name_never_retargets_writes(self):
         renamed = {**self.front, "friendly_name": "Plan 1/Entré"}
@@ -274,7 +343,8 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(first), {"at", "lock_id", "method", "user_slot", "profile_id", "profile_name"})
         self.assertEqual(first["profile_name"], "Anna")
         self.assertTrue(first["at"].endswith("+00:00"))
-        self.entry.options["profiles"][0].update(name="Nytt namn", unlock_notify_target="")
+        self.app.websocket_api.people(self.hass)["a"]["name"] = "Nytt namn"
+        self.entry.options["door_access"][0]["unlock_notify_target"] = ""
         self.send(action="lock", action_source_name="keypad", action_user=11)
         self.assertEqual(len(self.runtime["unlock_history"]), 1)
         self.send(**unlock)
@@ -289,13 +359,13 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         connection = Mock()
         with patch.object(api, "arm_check", return_value=(None, None, 11)):
             api.ws_expiry_arm(self.hass, connection, message)
-        self.entry.options["profiles"][0]["name"] = "Nytt namn"
+        self.app.websocket_api.people(self.hass)["a"]["name"] = "Nytt namn"
         tick = self.app.async_track_time_interval.call_args.args[1]
         with patch.object(self.app, "job_due", return_value=True):
             tick(None)
             await asyncio.sleep(0)
         self.send(action="pin_code_deleted", action_user=11)
-        self.entry.options["profiles"] = [{"id": "new", "name": "Ny ägare", "slot": 11}]
+        self.entry.options["door_access"] = [{"id": "new", "slot": 11}]
         api.ws_expiry_cancel(self.hass, connection, message)
         connection.send_error.assert_not_called()
         old, *trace = self.entry.options["expiry_diagnostics"]
@@ -329,7 +399,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["user_slot"] for r in snapshot], list(range(205, 5, -1)))
         self.assertTrue(await self.app.async_unload_entry(self.hass, self.entry))
         self.store.async_save.assert_awaited_once_with(snapshot)
-        self.entry.options["profiles"] = []
+        self.entry.options["door_access"] = []
         self.store.async_load.return_value = json.loads(json.dumps(snapshot))
         await self.setup_entry()
         self.assertEqual(self.runtime["unlock_history"], snapshot)

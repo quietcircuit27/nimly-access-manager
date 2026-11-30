@@ -22,6 +22,7 @@ from .safe_data import filter_state
 from .events import HISTORY_LIMIT, append_unlock, normalized_event
 from .enrollment import observe_unlock
 from .profiles import with_identity
+from .people import DIRECTORY, setup_people, options_for_display
 from .pin_ops import acknowledge
 from .profile_cleanup import finish_profile_removal
 from .pin_inventory import put_empty_note
@@ -36,6 +37,7 @@ def _history_store(hass, entry):
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register admin API and panel once, also across entry reloads."""
+    await setup_people(hass, Store(hass, 1, DIRECTORY, private=True, atomic_writes=True))
     register_websocket(hass)
     await hass.http.async_register_static_paths([
         StaticPathConfig(
@@ -50,7 +52,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b3",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b4",
         require_admin=True,
     )
     return True
@@ -114,7 +116,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             acknowledged = state.get("last_ack_profile")
             if acknowledged is not None:
                 profile_id, slot, kind = acknowledged
-                matching = next((p for p in entry.options.get("profiles", [])
+                matching = next((p for p in entry.options.get("door_access", [])
                                  if p["id"] == profile_id and p["slot"] == slot), None)
                 if kind == "add" and matching is not None:
                     managed[str(slot)] = profile_id
@@ -158,7 +160,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         updated = observe_unlock(entry.options, event, expected_lock_id=event_lock_id)
         if updated is not None:
             hass.config_entries.async_update_entry(entry, options=updated)
-        event = with_identity(event, entry.options)
+        event = with_identity(event, options_for_display(hass, entry))
         if event["action"] == "unlock":
             at = datetime.now(timezone.utc).isoformat()
             history = append_unlock(state["unlock_history"], event, at)

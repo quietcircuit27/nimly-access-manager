@@ -14,12 +14,17 @@ def finish_profile_removal(options: dict, profile_id: str, slot: int) -> dict:
     intent = options.get("profile_delete_intent") or {}
     if intent.get("profile_id") != profile_id or intent.get("slot") != slot:
         return dict(options)
-    if not any(p.get("id") == profile_id and p.get("slot") == slot for p in options.get("profiles", [])):
+    if not any(p.get("id") == profile_id and p.get("slot") == slot for p in options.get("door_access", [])):
         return dict(options)
     if profile_has_credentials(options, profile_id):
         return dict(options)
+    return remove_door_access(options, profile_id, slot)
+
+
+def remove_door_access(options, profile_id, slot):
+    """Discard local credential references after the caller has resolved access."""
     new = dict(options)
-    new["profiles"] = [p for p in options.get("profiles", []) if p.get("id") != profile_id]
+    new["door_access"] = [p for p in options.get("door_access", []) if p.get("id") != profile_id]
     for key in REGISTER.values():
         if key in options:
             new[key] = [r for r in options[key] if r["profile_id"] != profile_id]

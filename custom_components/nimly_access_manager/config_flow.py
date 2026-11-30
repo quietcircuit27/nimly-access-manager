@@ -1,4 +1,4 @@
-"""Configure Zigbee2MQTT discovery and profiles for individual locks."""
+"""Configure Zigbee2MQTT discovery and manage PINs for existing users."""
 from __future__ import annotations
 
 import voluptuous as vol
@@ -8,9 +8,7 @@ from homeassistant.helpers import selector
 from .const import DEFAULT_BASE_TOPIC, DOMAIN
 from .devices import base_topic, configured_lock
 from .pin_ops import get_runtime, submit
-from .profiles import managed_status
-from .enrollment import profile_has_credentials
-from .people import PersonError, save_person
+from .people import PersonError, credential_target, door_profiles, people
 
 
 class NimlyAccessManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -60,184 +58,77 @@ class NimlyAccessManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class NimlyOptionsFlow(config_entries.OptionsFlow):
-    """Native HA configuration wizard for identity mappings, no lock writes."""
+    """Select an existing application user when managing a PIN from HA settings."""
 
-    def _profiles(self):
-        return list(self.config_entry.options.get("profiles", []))
-
-    def _choices(self):
-        return {p["id"]: f'{p["name"]} (plats {p["slot"]}; {managed_status(self.config_entry.options, p)})' for p in self._profiles()}
-
-    def _store(self, profiles):
-        # Preserve other options for forwards compatibility.
-        return self.async_create_entry(title="", data={**self.config_entry.options, "profiles": profiles})
+    def _legacy_pin_slots(self):
+        options = self.config_entry.options
+        used = {p["user_id"] for p in people(self.hass).values()}
+        used.update(ref["slot"] for ref in options.get("door_access", []))
+        used.update(int(slot) for slot in options.get("managed_slots", {}))
+        return sorted(set(options.get("test_slots", [])) - used)
 
     async def async_step_init(self, user_input=None):
         if self.config_entry.data.get("discovery_only"):
             return self.async_abort(reason="select_lock_in_panel")
-        actions = {"add": "Lägg till profil", "pin_add": "Programmera PIN på vald plats", "pin_delete": "Radera PIN på vald plats"}
-        if self._profiles():
-            actions.update({"profile_pin_add": "Profil: skapa eller byt PIN", "profile_pin_delete": "Profil: återkalla PIN"})
-        if self._profiles():
-            actions.update({"edit": "Redigera profil", "remove": "Ta bort profil"})
-        if user_input:
+        actions = {}
+        if people(self.hass):
+            actions.update(profile_pin_add="Programmera användarens PIN", profile_pin_delete="Återkalla användarens PIN")
+        if self._legacy_pin_slots():
+            actions["pin_delete"] = "Radera äldre PIN utan användare"
+        if not actions:
+            return self.async_abort(reason="no_profiles")
+        if user_input and user_input["operation"] in actions:
             return await getattr(self, f'async_step_{user_input["operation"]}')()
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema({vol.Required("operation"): vol.In(actions)}),
-        )
-
-    def _profile_schema(self, profile=None):
-        profile = profile or {}
-        fields = {
-            vol.Required("name", default=profile.get("name", "")): vol.All(str, vol.Length(min=1, max=60)),
-            vol.Required("category", default=("family" if profile.get("category") == "other" else profile.get("category", "family"))): vol.In({
-                "family": "Användare", "guest": "Gäst", "service": "Service"
-            }),
-        }
-        person = profile.get("person_entity_id")
-        if person:
-            fields[vol.Optional("person_entity_id", default=person)] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="person")
-            )
-        else:
-            fields[vol.Optional("person_entity_id")] = selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="person")
-            )
-        return vol.Schema(fields)
-
-    def _save_person(self, user_input, profile_id=None):
-        name = user_input["name"].strip()
-        if not name:
-            return {"base": "empty_name"}
-        fields = {"name": name, "category": user_input["category"], "person_entity_id": user_input.get("person_entity_id") or None}
-        try:
-            save_person(self.hass, fields, [self.config_entry.entry_id], profile_id)
-        except PersonError as exc:
-            return {"base": exc.code}
-        return {}
-
-    async def async_step_add(self, user_input=None):
-        errors = {}
-        if user_input is not None:
-            errors = self._save_person(user_input)
-            if not errors:
-                return self.async_create_entry(title="", data=dict(self.config_entry.options))
-        return self.async_show_form(step_id="add", data_schema=self._profile_schema(), errors=errors)
-
-    async def async_step_edit(self, user_input=None):
-        if not self._profiles():
-            return self.async_abort(reason="no_profiles")
-        if user_input:
-            self._selected = user_input["profile_id"]
-            return await self.async_step_edit_details()
-        return self.async_show_form(
-            step_id="edit",
-            data_schema=vol.Schema({vol.Required("profile_id"): vol.In(self._choices())}),
-        )
-
-    async def async_step_edit_details(self, user_input=None):
-        current = next((p for p in self._profiles() if p["id"] == self._selected), None)
-        if current is None:
-            return self.async_abort(reason="no_profiles")
-        errors = {}
-        if user_input is not None:
-            errors = self._save_person(user_input, self._selected)
-            if not errors:
-                return self.async_create_entry(title="", data=dict(self.config_entry.options))
-        return self.async_show_form(
-            step_id="edit_details", data_schema=self._profile_schema(current), errors=errors
-        )
-
-    async def async_step_remove(self, user_input=None):
-        if not self._profiles():
-            return self.async_abort(reason="no_profiles")
-        if user_input:
-            self._selected = user_input["profile_id"]
-            return await self.async_step_remove_confirm()
-        return self.async_show_form(
-            step_id="remove",
-            data_schema=vol.Schema({vol.Required("profile_id"): vol.In(self._choices())}),
-        )
-
-    async def async_step_remove_confirm(self, user_input=None):
-        if user_input is not None:
-            if not user_input["confirm"]:
-                return self.async_abort(reason="cancelled")
-            profile = next(p for p in self._profiles() if p["id"] == self._selected)
-            if profile_has_credentials(self.config_entry.options, profile["id"]):
-                return self.async_abort(reason="physical_access_remaining")
-            if str(profile["slot"]) in self.config_entry.options.get("managed_slots", {}):
-                return self.async_abort(reason="revoke_pin_before_removing_profile")
-            return self._store([p for p in self._profiles() if p["id"] != self._selected])
-        return self.async_show_form(
-            step_id="remove_confirm",
-            data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
-        )
-
-    async def async_step_pin_add(self, user_input=None):
-        errors = {}
-        if user_input is not None:
-            if not user_input.get("confirm"):
-                errors["base"] = "confirmation_required"
-            else:
-                error = await submit(self.hass, self.config_entry, int(user_input["slot"]), "add", user_input["pin"])
-                if error is None:
-                    return self.async_abort(reason="pin_submitted")
-                errors["base"] = error
-        return self.async_show_form(
-            step_id="pin_add", errors=errors,
-            data_schema=vol.Schema({
-                vol.Required("slot"): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
-                vol.Required("pin"): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
-                vol.Required("confirm", default=False): bool,
-            }),
-        )
+        return self.async_show_form(step_id="init", data_schema=vol.Schema({vol.Required("operation"): vol.In(actions)}))
 
     async def async_step_pin_delete(self, user_input=None):
-        runtime = get_runtime(self.hass, self.config_entry)
-        slots = sorted(runtime.get("test_slots", set())) if runtime else []
-        managed = {int(slot) for slot in self.config_entry.options.get("managed_slots", {})}
-        slots = [slot for slot in slots if slot not in managed]
+        slots = self._legacy_pin_slots()
         if not slots:
             return self.async_abort(reason="no_test_slots")
         errors = {}
+        if user_input:
+            slot = int(user_input["slot"])
+            if not user_input["confirm"]:
+                errors["base"] = "confirmation_required"
+            elif slot not in slots:
+                errors["base"] = "not_test_slot"
+            else:
+                error = await submit(self.hass, self.config_entry, slot, "delete")
+                if not error:
+                    return self.async_abort(reason="pin_submitted")
+                errors["base"] = error
+        return self.async_show_form(step_id="pin_delete", errors=errors, data_schema=vol.Schema({
+            vol.Required("slot"): vol.In({str(n): str(n) for n in slots}), vol.Required("confirm", default=False): bool,
+        }))
+
+    async def async_step_profile_pin_add(self, user_input=None):
+        """One profile-selected write; slot is NOT independently user-editable."""
+        choices = {}
+        for person in people(self.hass).values():
+            try:
+                target = credential_target(self.hass, self.config_entry, person["id"], allow_new=True)
+            except PersonError:
+                continue
+            choices[person["id"]] = f'{person["name"]} (ID {person["user_id"]}, PIN-plats {target["slot"]})'
+        if not choices:
+            return self.async_abort(reason="no_eligible_people")
+        errors = {}
         if user_input is not None:
             if not user_input.get("confirm"):
                 errors["base"] = "confirmation_required"
             else:
-                error = await submit(self.hass, self.config_entry, int(user_input["slot"]), "delete")
-                if error is None:
-                    return self.async_abort(reason="pin_submitted")
-                errors["base"] = error
-        return self.async_show_form(
-            step_id="pin_delete", errors=errors,
-            data_schema=vol.Schema({
-                vol.Required("slot"): vol.In({str(v): f"Plats {v}" for v in slots}),
-                vol.Required("confirm", default=False): bool,
-            }),
-        )
-
-    async def async_step_profile_pin_add(self, user_input=None):
-        """One profile-selected write; slot is NOT independently user-editable."""
-        if not self._profiles():
-            return self.async_abort(reason="no_profiles")
-        errors = {}
-        if user_input is not None:
-            profile = next((p for p in self._profiles() if p["id"] == user_input["profile_id"]), None)
-            if profile is None:
-                errors["base"] = "no_profiles"
-            elif not user_input.get("confirm"):
-                errors["base"] = "confirmation_required"
-            else:
-                error = await submit(self.hass, self.config_entry, profile["slot"], "add", user_input["pin"], profile_id=profile["id"])
-                if error is None:
+                try:
+                    target = credential_target(self.hass, self.config_entry, user_input["profile_id"], allow_new=True)
+                    error = await submit(self.hass, self.config_entry, target["slot"], "add", user_input["pin"], profile_id=target["id"])
+                except PersonError as exc:
+                    error = exc.code
+                if not error:
                     return self.async_abort(reason="pin_submitted")
                 errors["base"] = error
         return self.async_show_form(
             step_id="profile_pin_add", errors=errors,
             data_schema=vol.Schema({
-                vol.Required("profile_id"): vol.In(self._choices()),
+                vol.Required("profile_id"): vol.In(choices),
                 vol.Required("pin"): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
                 vol.Required("confirm", default=False): bool,
             }),
@@ -245,7 +136,7 @@ class NimlyOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_profile_pin_delete(self, user_input=None):
         """Only allow deleting a slot positively acknowledged as owned by the selected profile."""
-        profiles = {p["id"]: p for p in self._profiles()}
+        profiles = {p["id"]: p for p in door_profiles(self.hass, self.config_entry)}
         managed = self.config_entry.options.get("managed_slots", {})
         candidates = {p["id"]: f'{p["name"]} (plats {p["slot"]})'
                       for p in profiles.values() if managed.get(str(p["slot"])) == p["id"]}

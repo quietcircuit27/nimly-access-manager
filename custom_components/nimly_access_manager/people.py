@@ -1,9 +1,11 @@
-"""One identity across doors, with independent slot reservations and credentials."""
+"""Application-owned identities and their door-specific credential references."""
+import asyncio
 from uuid import uuid4
 
 from .const import DOMAIN
-from .expiry import is_locked
-from .slot_allocator import allocate_slot
+from .slot_allocator import SLOT_RANGES, occupied_slots
+
+DIRECTORY = f"{DOMAIN}.people"
 
 
 class PersonError(ValueError):
@@ -12,51 +14,149 @@ class PersonError(ValueError):
         self.code = code
 
 
-def save_person(hass, fields, entry_ids, profile_id=None):
-    """Validate every assignment before saving any. This callback never yields or sends MQTT."""
-    entries = {e.entry_id: e for e in hass.config_entries.async_entries(DOMAIN)
-               if not e.data.get("discovery_only")}
-    targets = set(entry_ids)
-    if not targets or not targets.issubset(entries):
-        raise PersonError("invalid_door", "Välj minst en tillagd dörr.")
-    memberships = {}
-    for entry_id, entry in entries.items():
-        for row in entry.options.get("profiles", []):
-            if profile_id and row["id"] == profile_id:
-                memberships[entry_id] = row
-            elif not profile_id and fields["person_entity_id"] and row.get("person_entity_id") == fields["person_entity_id"]:
-                raise PersonError("person_in_use", "Home Assistant-personen är redan kopplad till en användare.")
-    if profile_id and not memberships:
-        raise PersonError("not_found", "Användaren finns inte längre.")
-    person_id = profile_id or uuid4().hex
-    updates = []
-    slots = {}
-    for key in sorted(targets | memberships.keys()):
-        entry = entries[key]
-        options = entry.options
-        runtime = hass.data.get(DOMAIN, {}).get(key, {})
-        old = memberships.get(key)
-        if old:
-            slots[key] = old["slot"]
-            if all(old.get(k) == v for k, v in fields.items()):
-                continue
-        job = options.get("expiry_job") or {}
-        intent = options.get("profile_delete_intent") or {}
-        if (options.get("rfid_operation") or (old and intent.get("profile_id") == person_id)
-                or (is_locked(job) and job.get("profile_id") == person_id)
-                or runtime.get("pending") or runtime.get("blocked_operation") or runtime.get("expiry_hold")):
-            raise PersonError("operation_active", "Slutför pågående åtkomständring på dörren först.")
-        slot = old["slot"] if old else allocate_slot(fields["category"], options, runtime)
+def _occupied(hass):
+    slots = set()
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        slots.update(occupied_slots(entry.options, runtime))
+    return slots
+
+
+async def setup_people(hass, store):
+    """Save identities first so an interrupted migration can safely resume."""
+    rows = (await store.async_load() or {}).copy()
+    entries = sorted(hass.config_entries.async_entries(DOMAIN),
+                     key=lambda e: (not e.data.get("legacy"), e.entry_id))
+    taken = {p["user_id"] for p in rows.values()}
+    unavailable = taken | _occupied(hass)
+    legacy = {}
+    for entry in entries:
+        for p in entry.options.get("profiles", []):
+            legacy.setdefault(p["id"], []).append(p)
+    # First retain an existing slot per identity wherever it is unique.
+    for pid, copies in legacy.items():
+        if pid in rows:
+            continue
+        slot = next((p["slot"] for p in copies if p["slot"] not in taken), None)
+        first = copies[0]
         if slot is None:
-            raise PersonError("no_free_slots", f"Inga lediga användarplatser på {entry.title}.")
-        profiles = options.get("profiles", [])
-        if (any(p["slot"] == slot and p["id"] != person_id for p in profiles)
-                or options.get("managed_slots", {}).get(str(slot)) not in (None, person_id)):
-            raise PersonError("slot_taken", "Platsen är reserverad för en annan användare.")
-        updated = {**(old or {}), **fields, "id": person_id, "slot": slot}
-        rows = [updated if p["id"] == person_id else p for p in profiles] if old else [*profiles, updated]
-        updates.append((entry, rows))
-        slots[key] = slot
-    for entry, rows in updates:
-        hass.config_entries.async_update_entry(entry, options={**entry.options, "profiles": rows})
-    return person_id, slots
+            # Old installations could use the same local ID on many different doors.
+            candidates = (*SLOT_RANGES.get(first.get("category"), SLOT_RANGES["family"]), *range(3, 1000))
+            slot = next((n for n in candidates if n not in unavailable), None)
+            if slot is None:
+                raise PersonError("no_free_slots", "Det finns inga lediga användar-ID:n för migreringen.")
+        rows[pid] = {"id": pid, "user_id": slot, "name": first["name"],
+                     "category": first.get("category", "family"), "person_entity_id": first.get("person_entity_id")}
+        taken.add(slot)
+        unavailable.add(slot)
+    if legacy:
+        await store.async_save(rows)
+    for entry in entries:
+        if "profiles" not in entry.options:
+            continue
+        options = dict(entry.options)
+        options["door_access"] = [{k: p[k] for k in ("id", "slot", "unlock_notify_target") if k in p}
+                                  for p in options.pop("profiles")]
+        hass.config_entries.async_update_entry(entry, options=options)
+    hass.data[DIRECTORY] = {"people": rows, "store": store, "lock": asyncio.Lock(), "reserving": set(), "removing": set()}
+
+
+def people(hass):
+    return hass.data[DIRECTORY]["people"]
+
+
+async def save_person(hass, fields, profile_id=None):
+    state = hass.data[DIRECTORY]
+    async with state["lock"]:
+        rows = people(hass)
+        old = rows.get(profile_id)
+        if profile_id is not None and not old:
+            raise PersonError("not_found", "Användaren finns inte längre.")
+        entity = fields.get("person_entity_id")
+        if entity and any(p["id"] != profile_id and p.get("person_entity_id") == entity for p in rows.values()):
+            raise PersonError("person_in_use", "Home Assistant-personen är redan kopplad till en användare.")
+        if old:
+            user_id = old["user_id"]
+        else:
+            used = _occupied(hass) | {p["user_id"] for p in rows.values()}
+            user_id = next((n for n in SLOT_RANGES[fields["category"]] if n not in used), None)
+            if user_id is None:
+                raise PersonError("no_free_slots", "Alla användar-ID:n i kategorin är reserverade.")
+        pid = profile_id or uuid4().hex
+        person = {**fields, "id": pid, "user_id": user_id}
+        updated = {**rows, pid: person}
+        state["reserving"].add(user_id)
+        try:
+            await state["store"].async_save(updated)
+            state["people"] = updated
+        finally:
+            state["reserving"].discard(user_id)
+        return person
+
+
+async def remove_person(hass, pid):
+    state = hass.data[DIRECTORY]
+    async with state["lock"]:
+        rows = people(hass)
+        if pid not in rows:
+            raise PersonError("not_found", "Användaren finns inte längre.")
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if any(ref["id"] == pid for ref in entry.options.get("door_access", [])):
+                raise PersonError("access_remaining", "Ta först bort användarens åtkomst på dörrarna.")
+        updated = {key: p for key, p in rows.items() if key != pid}
+        state["removing"].add(pid)
+        try:
+            await state["store"].async_save(updated)
+            state["people"] = updated
+        finally:
+            state["removing"].discard(pid)
+
+
+def reserved(hass, slot):
+    return slot in hass.data[DIRECTORY]["reserving"] or any(p["user_id"] == slot for p in people(hass).values())
+
+
+def door_profiles(hass, entry):
+    directory = people(hass)
+    profiles = []
+    for ref in entry.options.get("door_access", []):
+        person = directory.get(ref["id"])
+        if person:
+            profiles.append({**person, **ref, "slot": ref["slot"] or person["user_id"],
+                             "pin_assigned": ref["slot"] is not None})
+    return profiles
+
+
+def options_for_display(hass, entry):
+    return {**entry.options, "profiles": door_profiles(hass, entry)}
+
+
+def credential_target(hass, entry, pid, *, allow_new=False, physical=False):
+    """Resolve the exact slot for this door. Retain historical physical mappings."""
+    person = people(hass).get(pid)
+    if not person or not entry or pid in hass.data[DIRECTORY]["removing"]:
+        raise PersonError("not_found", "Användaren eller låset finns inte längre.")
+    refs = entry.options.get("door_access", [])
+    ref = next((r for r in refs if r["id"] == pid), None)
+    slot = ref["slot"] if ref and ref["slot"] is not None else person["user_id"]
+    target = {**person, "slot": slot}
+    if physical:
+        return target
+    has_pin_slot = ref is not None and ref["slot"] is not None
+    if not has_pin_slot and not allow_new:
+        raise PersonError("not_found", "Användaren har ingen PIN-plats på dörren.")
+    owner = entry.options.get("managed_slots", {}).get(str(slot))
+    if (owner not in (None, pid) or any(r["slot"] == slot and r["id"] != pid for r in refs)
+            or (not has_pin_slot and slot in occupied_slots(entry.options, hass.data.get(DOMAIN, {}).get(entry.entry_id)))):
+        raise PersonError("slot_taken", f"Plats {slot} är upptagen på den valda dörren.")
+    return target
+
+
+def with_access(options, person, *, pin=False):
+    refs = options.get("door_access", [])
+    ref = next((r for r in refs if r["id"] == person["id"]), None)
+    if ref is None:
+        return {**options, "door_access": [*refs, {"id": person["id"], "slot": person["slot"] if pin else None}]}
+    if pin and ref["slot"] is None:
+        return {**options, "door_access": [{**r, "slot": person["slot"]} if r["id"] == person["id"] else r for r in refs]}
+    return options

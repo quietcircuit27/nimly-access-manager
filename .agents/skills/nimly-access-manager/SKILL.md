@@ -5,13 +5,15 @@ description: Använd vid arbete i Home Assistant-integrationen Nimly Access Mana
 
 # Nimly Access Manager
 
-## Dela en användare mellan dörrar
+## Skapa användaren i appens register
 
 Utgå från `devices.py` och `config_flow.py` i `custom_components/nimly_access_manager/`. Läs Zigbee2MQTT:s enhetslista på `<base_topic>/bridge/devices`. Det sparade MQTT-meddelandet kan komma direkt vid prenumeration. Enhetslistan visar vilka lås som går att lägga till. Upplåsningar kommer på låsets eget ämne.
 
 Visa aktiverade, stödda Nimly-enheter som exponerar typen `lock`. **Lägg till lås** kopplar en upptäckt dörr till panelen. Identifiera dörren med basämne och IEEE-adress och följ ändringar av `friendly_name` för visning och prenumeration.
 
-Utgå från användaren på startsidan. **Redigera användare och dörrar** kan tilldela samma profil-ID till flera konfigurationsposter. I `people.py` valideras alla valda dörrar innan användarplatser sparas. Behåll befintliga platsnummer och slå aldrig ihop personer enbart utifrån visningsnamn. Namn, kategori och HA-person följer identiteten. PIN, brickor, fingeravtryck, scheman, kvittenser och notismottagare hör till respektive dörr. En reserverad plats ger i sig ingen fungerande kod.
+Spara användarens identitet i appens gemensamma register i `people.py`. Reservera ett numeriskt användar-ID när personen skapas, även om inga lås lagts till. Behåll ID:t när personen redigeras och när den sista dörråtkomsten tas bort. Under personen väljer administratören **Lägg till kod** och därefter dörr. En ny PIN använder användar-ID:t som plats på den valda dörren. Återanvänd samma person för fler dörrar.
+
+Vid migrering identifieras personer med sitt beständiga profil-ID. Bevara befintliga fysiska platser, även om samma person haft olika PIN-platser på olika dörrar. Personer med samma namn kan ha olika identiteter. På dörren sparas referenser till personen och uppgifter om koder, brickor, fingeravtryck, scheman, kvittenser och notismottagare.
 
 Huvudentré är ett Code Pro och Groventré har lagts till via Zigbee2MQTT. Äldre lokala Nimly Connect-anteckningar är inte bevis för behörighet på det tillagda låset. Bevara historik och händelse-ID vid uppgradering. Kontrollera rätten att programmera PIN mot aktuell metadata för Code och Code Pro. Båda har brickor. Fingeravtryck och den verifierade fjärraderingen av RFID gäller Code Pro.
 

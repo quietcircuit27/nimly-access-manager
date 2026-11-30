@@ -13,12 +13,14 @@ from .devices import supports_pin, configured_lock, base_topic, discovery_status
 from .events import HISTORY_LIMIT
 from .pin_ops import get_runtime, submit, resolve_uncertain
 from .slot_allocator import SLOT_RANGES
-from .people import PersonError, save_person
+from .people import (PersonError, credential_target, door_profiles, options_for_display,
+                     people, remove_person, save_person, with_access)
 from .profiles import managed_status
+from .profile_cleanup import remove_door_access
 from .pin_inventory import pin_inventory_state, put_empty_note
 from .schedules import validate_schedule, preview
 from .expiry import arm_check, is_locked
-from .diagnostics import expiry_profile_name, record
+from .diagnostics import record
 from . import enrollment
 from .rfid_ops import credentials, link as link_rfid, revoke as revoke_rfid, resolve as resolve_rfid
 
@@ -35,10 +37,6 @@ def _entry(hass, msg, *, status=False):
     return next((e for e in entries if not e.data.get("discovery_only")), entries[0] if entries else None)
 
 
-def _profiles(entry):
-    return list(entry.options.get("profiles", []))
-
-
 def _external_access(entry, profile_id: str) -> list[str]:
     """Return locally recorded external lock access; this never queries or controls a lock."""
     raw = entry.options.get("external_access", {}).get(profile_id, [])
@@ -48,6 +46,7 @@ def _external_access(entry, profile_id: str) -> list[str]:
 
 
 def _status(hass, entry):
+    options = options_for_display(hass, entry)
     runtime = get_runtime(hass, entry)
     lock = runtime.get("lock", {}) if runtime else {}
     metadata = lock.get("metadata", {})
@@ -99,8 +98,8 @@ def _status(hass, entry):
                       "pin_status": managed_status(entry.options, p),
                       "pin_inventory_state": pin_inventory_state(entry.options, p),
                       "managed": entry.options.get("managed_slots", {}).get(str(p["slot"])) == p["id"],
-                      "expiry_eligibility": arm_check(entry.options, p["id"])[0]}
-                     for p in _profiles(entry)],
+                      "expiry_eligibility": arm_check(options, p["id"])[0]}
+                     for p in options["profiles"]],
     }
 
 
@@ -110,6 +109,10 @@ def _status(hass, entry):
 def ws_status(hass, connection, msg):
     entry = _entry(hass, msg, status=True)
     if not entry:
+        if msg.get("overview") and "entry_id" not in msg:
+            connection.send_result(msg["id"], {"discovery_only": True, "people": list(people(hass).values()),
+                                               "doors": [], "available_devices": [], "inventory_received": False})
+            return
         connection.send_error(msg["id"], "not_found", "Nimly integration not configured")
         return
     result = _status(hass, entry)
@@ -124,7 +127,7 @@ def ws_status(hass, connection, msg):
             inventory_received |= status["inventory_received"]
             for device in status["available_devices"]:
                 available[(base_topic(other), device["ieee_address"])] = {**device, "source_entry_id": other.entry_id}
-        result.update(doors=doors, available_devices=list(available.values()), inventory_received=inventory_received)
+        result.update(people=list(people(hass).values()), doors=doors, available_devices=list(available.values()), inventory_received=inventory_received)
     connection.send_result(msg["id"], result)
 
 
@@ -156,23 +159,16 @@ async def ws_device_add(hass, connection, msg):
     connection.send_result(msg["id"], {"entry_id": added.entry_id})
 
 
-@callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
-    vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/profile_save",
-    vol.Optional("entry_ids"): [str],
     vol.Optional("profile_id"): str,
     vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
     vol.Required("category"): vol.In(["family", "guest", "service"]),
-    vol.Optional("slot"): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
     vol.Optional("person_entity_id", default=""): str,
 })
-def ws_profile_save(hass, connection, msg):
-    entry = _entry(hass, msg)
-    if not entry:
-        connection.send_error(msg["id"], "not_found", "Not configured")
-        return
+@websocket_api.async_response
+async def ws_profile_save(hass, connection, msg):
     name = msg["name"].strip()
     if not name:
         connection.send_error(msg["id"], "invalid_name", "Name is empty")
@@ -181,21 +177,29 @@ def ws_profile_save(hass, connection, msg):
     if person and (not person.startswith("person.") or hass.states.get(person) is None):
         connection.send_error(msg["id"], "invalid_person", "Unknown Home Assistant person")
         return
-    profile_id = msg.get("profile_id")
-    old = next((p for p in _profiles(entry) if p["id"] == profile_id), None)
-    if profile_id and not old and "entry_ids" not in msg:
-        connection.send_error(msg["id"], "not_found", "Användaren är inte tilldelad den här dörren.")
-        return
-    if "slot" in msg and (not old or msg["slot"] != old["slot"]):
-        connection.send_error(msg["id"], "slot_immutable", "Användarplatsen tilldelas av integrationen.")
-        return
     try:
-        person_id, slots = save_person(hass, {"name": name, "category": msg["category"], "person_entity_id": person or None},
-                                       msg.get("entry_ids", [entry.entry_id]), profile_id)
+        row = await save_person(hass, {"name": name, "category": msg["category"], "person_entity_id": person or None},
+                                msg.get("profile_id"))
     except PersonError as exc:
         connection.send_error(msg["id"], exc.code, str(exc))
         return
-    connection.send_result(msg["id"], {"profile_id": person_id, "slot": slots.get(entry.entry_id), "slots": slots})
+    connection.send_result(msg["id"], {"profile_id": row["id"], "user_id": row["user_id"]})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/person_remove",
+    vol.Required("profile_id"): str,
+    vol.Required("confirm"): vol.Equal(True),
+})
+@websocket_api.async_response
+async def ws_person_remove(hass, connection, msg):
+    try:
+        await remove_person(hass, msg["profile_id"])
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
+        return
+    connection.send_result(msg["id"])
 
 
 @callback
@@ -208,7 +212,7 @@ def ws_profile_save(hass, connection, msg):
 })
 def ws_unlock_notifications(hass, connection, msg):
     entry = _entry(hass, msg)
-    profiles = _profiles(entry) if entry else []
+    profiles = entry.options.get("door_access", []) if entry else []
     profile = next((p for p in profiles if p["id"] == msg["profile_id"]), None)
     if profile is None:
         connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
@@ -221,7 +225,7 @@ def ws_unlock_notifications(hass, connection, msg):
         connection.send_error(msg["id"], "invalid_target", "Notismottagaren är inte tillgänglig i Home Assistant.")
         return
     updated = {**profile, "unlock_notify_target": target}
-    hass.config_entries.async_update_entry(entry, options={**entry.options, "profiles": [
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "door_access": [
         updated if p["id"] == profile["id"] else p for p in profiles
     ]})
     connection.send_result(msg["id"])
@@ -242,7 +246,7 @@ def ws_profile_mark_empty(hass, connection, msg):
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
-    profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None)
+    profile = next((p for p in door_profiles(hass, entry) if p["id"] == msg["profile_id"]), None)
     if profile is None:
         connection.send_error(msg["id"], "not_found", "Profile not found")
         return
@@ -278,7 +282,7 @@ async def ws_profile_delete(hass, connection, msg):
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
-    profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None)
+    profile = next((p for p in door_profiles(hass, entry) if p["id"] == msg["profile_id"]), None)
     if not profile:
         connection.send_error(msg["id"], "not_found", "Profile not found")
         return
@@ -297,6 +301,10 @@ async def ws_profile_delete(hass, connection, msg):
         return
     slot = profile["slot"]
     owner = entry.options.get("managed_slots", {}).get(str(slot))
+    if not profile["pin_assigned"] or (owner is None and pin_inventory_state(entry.options, profile) in ("marked_empty", "cleared_ack")):
+        hass.config_entries.async_update_entry(entry, options=remove_door_access(entry.options, profile["id"], slot))
+        connection.send_result(msg["id"], {"submitted": False, "awaiting_ack": False})
+        return
     if owner is not None and owner != profile["id"]:
         connection.send_error(msg["id"], "slot_owned_by_other", "Slot is owned by another profile")
         return
@@ -361,9 +369,10 @@ async def ws_pin_submit(hass, connection, msg):
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
-    p = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None)
-    if not p:
-        connection.send_error(msg["id"], "not_found", "Profile not found")
+    try:
+        p = credential_target(hass, entry, msg["profile_id"], allow_new=msg["operation"] == "add")
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
         return
     if entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "rfid_unresolved", "Verify RFID operation first")
@@ -437,7 +446,7 @@ def ws_schedule_save(hass, connection, msg):
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
-    if not any(p["id"] == msg["profile_id"] for p in _profiles(entry)):
+    if not any(p["id"] == msg["profile_id"] for p in door_profiles(hass, entry)):
         connection.send_error(msg["id"], "not_found", "Profile not found")
         return
     try:
@@ -477,12 +486,12 @@ def ws_expiry_arm(hass, connection, msg):
     if not supports_pin(meta):
         connection.send_error(msg["id"], "unsupported", "Låsets PIN-stöd kunde inte verifieras.")
         return
-    error, end, slot = arm_check(entry.options, msg["profile_id"])
+    error, end, slot = arm_check(options_for_display(hass, entry), msg["profile_id"])
     if error:
         connection.send_error(msg["id"], error, "Cannot arm: " + error)
         return
     profile_id = msg["profile_id"]
-    job = {"profile_id": profile_id, "profile_name": expiry_profile_name(entry.options, profile_id),
+    job = {"profile_id": profile_id, "profile_name": people(hass)[profile_id]["name"],
            "slot": slot, "end": entry.options["schedules"][profile_id]["end"], "state": "armed"}
     hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
     record(hass, entry, "armed", job=job)
@@ -562,9 +571,10 @@ def ws_expiry_reconcile(hass, connection, msg):
 })
 def ws_enroll(hass, connection, msg):
     entry = _entry(hass, msg)
-    profile = next((p for p in _profiles(entry) if p["id"] == msg["profile_id"]), None) if entry else None
-    if not profile:
-        connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
+    try:
+        profile = credential_target(hass, entry, msg["profile_id"], physical=True)
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
         return
     runtime = get_runtime(hass, entry) or {}
     metadata = runtime.get("lock", {}).get("metadata", {})
@@ -577,7 +587,7 @@ def ws_enroll(hass, connection, msg):
         connection.send_error(msg["id"], "operation_active", "Slutför pågående borttagning först.")
         return
     try:
-        options, row = enrollment.reserve(entry.options, msg["method"], profile, msg["label"], min_slot=3 if model == "NimlyCode" else 1)
+        options, row = enrollment.reserve(with_access(entry.options, profile), msg["method"], profile, msg["label"], min_slot=3 if model == "NimlyCode" else 1)
     except ValueError as exc:
         connection.send_error(msg["id"], "no_free_slot", str(exc))
         return
@@ -625,8 +635,10 @@ def ws_enrollment_change(hass, connection, msg):
 })
 def ws_rfid_link(hass, connection, msg):
     entry = _entry(hass, msg)
-    if not entry or not any(p["id"] == msg["profile_id"] for p in _profiles(entry)):
-        connection.send_error(msg["id"], "not_found", "Profile not found")
+    try:
+        profile = credential_target(hass, entry, msg["profile_id"], physical=True)
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
         return
     if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "operation_active", "Finish current operation first")
@@ -634,7 +646,7 @@ def ws_rfid_link(hass, connection, msg):
     if entry.data.get("model_id") == "NimlyCode" and msg["slot"] < 3:
         connection.send_error(msg["id"], "invalid_slot", "Användarbrickor på Nimly Code börjar på plats 003.")
         return
-    opts, error = link_rfid(entry.options, msg["profile_id"], msg["slot"], msg["label"].strip())
+    opts, error = link_rfid(with_access(entry.options, profile), msg["profile_id"], msg["slot"], msg["label"].strip())
     if error:
         connection.send_error(msg["id"], error, error)
         return
@@ -699,7 +711,7 @@ def ws_external_access_set(hass, connection, msg):
     if not entry:
         connection.send_error(msg["id"], "not_found", "Not configured")
         return
-    if not any(p.get("id") == msg["profile_id"] for p in _profiles(entry)):
+    if not any(p.get("id") == msg["profile_id"] for p in door_profiles(hass, entry)):
         connection.send_error(msg["id"], "not_found", "Profile not found")
         return
     if msg["lock_id"] not in entry.data.get("external_locks", {}):
@@ -726,5 +738,5 @@ def ws_external_access_set(hass, connection, msg):
 
 def register(hass: HomeAssistant):
     websocket_api.async_register_command(hass, ws_unlock_notifications)
-    for command in (ws_device_add, ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
+    for command in (ws_person_remove, ws_device_add, ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
         websocket_api.async_register_command(hass, command)

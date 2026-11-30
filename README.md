@@ -26,21 +26,22 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b3**
+Current packaged version: **1.0.0b4**
 
 ## Adding locks
 
 Open **Nimly Access → Lägg till lås** and select a lock that is paired with
-Zigbee2MQTT. The panel lists each person once. Use **+ Lägg till** for a new
-person or **Redigera användare och dörrar** on an existing profile. Select the
-doors and save. Each selected door reserves its own available slot. Open the
-person and use the controls on the relevant door to program a PIN or enroll a tag.
+Zigbee2MQTT. **+ Lägg till** creates a person in the app and reserves a
+unique numeric user ID, even before a lock is added. Open the person, choose
+**Lägg till kod**, select the door and enter its PIN. Repeat for another door
+under the same person. Tags and fingerprints also start from the person.
 
-Adding a door to a person sends no lock commands. Existing slots, credentials,
-schedules and history stay on their original door. People with the same display
-name keep separate identities. Removing access on one door preserves the
-person’s access on their other doors. Old Nimly Connect access notes remain
-local and never grant access to a newly discovered lock.
+New PINs use the person's reserved ID on each door. Upgrades keep existing
+physical slot numbers, credentials, notifications and history. If different
+people previously shared a number on different doors, the app assigns distinct
+central IDs and keeps their original door mappings. Removing the last door's
+access leaves the person and their reserved ID in the app. To release the ID,
+choose **Redigera användare → Ta bort användare** after removing all door access.
 
 Nimly Code and Code Pro support PIN setup when Zigbee2MQTT exposes PIN management.
 The panel waits for the selected door's matching acknowledgement. If it times

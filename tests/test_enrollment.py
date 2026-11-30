@@ -22,7 +22,7 @@ def unlock(slot, method="rfid", **overrides):
 class EnrollmentTests(unittest.TestCase):
     def setUp(self):
         self.person = {"id": "p", "name": "Johan", "slot": 12}
-        self.options = {"profiles": [self.person]}
+        self.options = {"profiles": [self.person], "door_access": [{"id":"p", "slot":12}]}
 
     def test_atomic_reservation_resume_and_method_namespaces(self):
         options, tag = enroll.reserve(self.options, "rfid", self.person, "Nycklar")
@@ -63,7 +63,7 @@ class EnrollmentTests(unittest.TestCase):
         intent = {**verified, "profile_delete_intent": {"profile_id": "p", "slot": 12}}
         self.assertEqual(cleanup.finish_profile_removal(intent, "p", 12), intent)
         released, _ = enroll.change(intent, method, row["id"], "release")
-        self.assertEqual(cleanup.finish_profile_removal(released, "p", 12)["profiles"], [])
+        self.assertEqual(cleanup.finish_profile_removal(released, "p", 12)["door_access"], [])
 
     def test_skip_legacy_and_observed_slots_and_persist_occupied(self):
         options = {**self.options, "rfid_credentials": [{"id": "old", "profile_id": "other",

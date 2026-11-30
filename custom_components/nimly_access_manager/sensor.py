@@ -2,6 +2,7 @@
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from .people import door_profiles
 from .const import DOMAIN, SIGNAL_UPDATE
 from .devices import lock_name
 
@@ -42,7 +43,7 @@ class NimlyDiagnosticSensor(SensorEntity):
         if self._metric == "pin_operation_status":
             return self.hass.data[DOMAIN][self._entry.entry_id]["pin_status"]["state"]
         if self._metric == "profiles_summary":
-            return len(self._entry.options.get("profiles", []))
+            return len(door_profiles(self.hass, self._entry))
         return lock["telemetry"].get(self._metric)
 
     @property
@@ -55,7 +56,7 @@ class NimlyDiagnosticSensor(SensorEntity):
             return {"profiles": [
                 {"name": p["name"], "slot": p["slot"], "category": p["category"],
                  "person_entity_id": p.get("person_entity_id"), "pin_status": managed_status(self._entry.options, p)}
-                for p in self._entry.options.get("profiles", [])
+                for p in door_profiles(self.hass, self._entry)
             ]}
         return dict(lock["metadata"])
 

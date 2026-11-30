@@ -15,6 +15,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from .const import DOMAIN, SIGNAL_UPDATE
 from .devices import supports_pin
 from .pin_inventory import drop_empty_note, put_empty_note
+from .people import PersonError, credential_target, reserved, with_access
 from .profile_cleanup import finish_profile_removal
 
 TIMEOUT_SECONDS = 45
@@ -100,10 +101,19 @@ async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, prof
         return "revoke_failed_expiry_first"
     if runtime and runtime["lock"]["metadata"].get("ieee_address") != entry.data.get("ieee_address"):
         return "unsupported"
+    intent = entry.options.get("profile_delete_intent")
+    if intent and not (kind == "delete" and profile_id == intent["profile_id"] and slot == intent["slot"]):
+        return "deletion_pending"
+    options = entry.options
+    if profile_id is None and (reserved(hass, slot) or any(r["slot"] == slot for r in options.get("door_access", []))):
+        return "slot_taken"
     error = validate_target(runtime, slot, pin, kind)
     if profile_id is not None:
-        profile = next((p for p in entry.options.get("profiles", []) if p["id"] == profile_id and p["slot"] == slot), None)
-        if profile is None:
+        try:
+            profile = credential_target(hass, entry, profile_id, allow_new=kind == "add")
+        except PersonError as exc:
+            return exc.code
+        if profile["slot"] != slot:
             return "profile_mismatch"
         owner = entry.options.get("managed_slots", {}).get(str(slot))
         if owner is not None and owner != profile_id:
@@ -112,10 +122,12 @@ async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, prof
             return "not_managed_profile"
     if error and not (kind == "delete" and error == "not_test_slot" and profile_id is not None and (entry.options.get("managed_slots", {}).get(str(slot)) == profile_id or (legacy_confirmed and entry.options.get("managed_slots", {}).get(str(slot)) is None))):
         return error
+    if profile_id is not None:
+        options = with_access(options, profile, pin=True)
     pending = {"id": uuid4().hex, "started": monotonic(), "kind": kind, "slot": slot, "profile_id": profile_id}
     runtime["pending"] = pending
     # Durable non-secret write-ahead marker: a restart must never silently clear an unconfirmed write.
-    hass.config_entries.async_update_entry(entry, options={**drop_empty_note(entry.options, slot), "pin_inflight": {
+    hass.config_entries.async_update_entry(entry, options={**drop_empty_note(options, slot), "pin_inflight": {
         "kind": kind, "slot": slot, "profile_id": profile_id, "started_at": time(),
     }})
     runtime["pin_status"] = {"state": "awaiting_ack", "kind": kind, "slot": slot}
@@ -171,7 +183,7 @@ def resolve_uncertain(hass, entry, *, success: bool) -> str | None:
     if success:
         if kind == "add":
             slots.add(slot)
-            if profile_id and any(p["id"] == profile_id and p["slot"] == slot for p in options.get("profiles", [])):
+            if profile_id and any(p["id"] == profile_id and p["slot"] == slot for p in options.get("door_access", [])):
                 managed[str(slot)] = profile_id
         elif kind == "delete":
             slots.discard(slot)

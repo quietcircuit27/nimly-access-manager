@@ -9,7 +9,7 @@ def match_profile(options: dict, slot: int | None) -> dict | None:
     """Return mapping for a physical lock slot, if explicitly configured."""
     if type(slot) is not int or slot < 1:
         return None
-    matches = [p for p in options.get("profiles", []) if isinstance(p, dict) and p.get("slot") == slot]
+    matches = [p for p in options.get("profiles", []) if isinstance(p, dict) and p.get("pin_assigned", True) and p.get("slot") == slot]
     return matches[0] if len(matches) == 1 else None
 
 

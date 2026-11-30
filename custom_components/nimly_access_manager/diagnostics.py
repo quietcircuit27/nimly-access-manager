@@ -1,5 +1,6 @@
 """PIN-free, bounded audit trail for expiry operations (no secrets or MQTT payloads)."""
 from __future__ import annotations
+from .people import options_for_display
 from datetime import datetime, timezone
 
 MAX_EVENTS = 40
@@ -33,7 +34,7 @@ def record(hass, entry, event: str, *, job: dict, reason=None):
         item["slot"] = slot
     name = job.get("profile_name")
     if "profile_name" not in job:  # Job armed before names were saved.
-        name = expiry_profile_name(entry.options, job.get("profile_id"))
+        name = expiry_profile_name(options_for_display(hass, entry), job.get("profile_id"))
     if name:
         item["profile_name"] = name
     if reason is not None:

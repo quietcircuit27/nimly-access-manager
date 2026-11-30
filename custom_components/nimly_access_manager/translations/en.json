@@ -20,58 +20,10 @@
   "options": {
     "step": {
       "init": {
-        "title": "Access profiles",
-        "description": "Manage user slots for the selected lock.",
+        "title": "PIN codes",
+        "description": "Select a Nimly Access user to manage a PIN on this lock.",
         "data": {
           "operation": "Åtgärd"
-        }
-      },
-      "add": {
-        "title": "Lägg till tillträdesprofil",
-        "description": "The app reserves an available PIN slot for this profile.",
-        "data": {
-          "name": "Profilnamn",
-          "slot": "User slot (1–50)",
-          "category": "Typ av profil",
-          "person_entity_id": "Koppla till Home Assistant-person (valfritt)"
-        }
-      },
-      "edit": {
-        "title": "Välj profil att redigera",
-        "data": {
-          "profile_id": "Profil"
-        }
-      },
-      "edit_details": {
-        "title": "Redigera profilkoppling",
-        "description": "Ingen PIN ändras i låset.",
-        "data": {
-          "name": "Profilnamn",
-          "slot": "Användarplats",
-          "category": "Profiltyp",
-          "person_entity_id": "Home Assistant-person (valfritt)"
-        }
-      },
-      "remove": {
-        "title": "Välj profil att ta bort",
-        "data": {
-          "profile_id": "Profil"
-        }
-      },
-      "remove_confirm": {
-        "title": "Bekräfta borttagning",
-        "description": "Tar enbart bort kopplingen i Home Assistant. PIN-koden finns kvar i själva låset.",
-        "data": {
-          "confirm": "Ja, ta bort denna profilkoppling"
-        }
-      },
-      "pin_add": {
-        "title": "Set a PIN for the selected slot",
-        "description": "VARNING: Om kodplatsen används skrivs den över. Välj en plats du har kontrollerat. Skriv aldrig in din masterkod. PIN skickas via MQTT men lagras inte i integrationen. Kontrollera sedan sensorn PIN operation status och testa fysiskt med öppen dörr.",
-        "data": {
-          "slot": "PIN-plats (1-50)",
-          "pin": "PIN (4-8 siffror, får inte börja med 0)",
-          "confirm": "Jag godkänner att denna plats kan skrivas över"
         }
       },
       "pin_delete": {
@@ -122,14 +74,15 @@
       "not_managed_profile": "Ingen bekräftad PIN finns för den profilen."
     },
     "abort": {
-      "no_profiles": "Det finns inga profiler.",
+      "no_profiles": "Create a user in Nimly Access first.",
       "cancelled": "Ingen ändring gjordes.",
       "pin_submitted": "Kommandot skickades. Detta betyder inte att koden är sparad eller raderad! Kontrollera status-sensorn och testa fysiskt.",
       "no_test_slots": "There are no confirmed PINs available to clear here.",
       "no_managed_profiles": "Det finns inga verifierat hanterade profilkoder att återkalla.",
       "physical_access_remaining": "Finish removing this person’s tags and fingerprints in Nimly Access first.",
       "revoke_pin_before_removing_profile": "Återkalla den hanterade PIN-koden innan du tar bort profilen.",
-      "select_lock_in_panel": "Open Nimly Access and choose Add lock."
+      "select_lock_in_panel": "Open Nimly Access and choose Add lock.",
+      "no_eligible_people": "No user has an available PIN slot on this door."
     }
   }
 }

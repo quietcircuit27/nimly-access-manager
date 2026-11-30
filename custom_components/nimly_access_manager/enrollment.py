@@ -58,7 +58,7 @@ def change(options, method, credential_id, operation, now=None, *, code_model=Fa
         # Keep a known pre-existing credential out of the allocation pool.
         unavailable = dict(options.get("other_credential_slots", {}))
         unavailable[method] = sorted({*unavailable.get(method, []), row["slot"]})
-        profile = next(p for p in options["profiles"] if p["id"] == row["profile_id"])
+        profile = {"id": row["profile_id"], "slot": row["slot"]}
         remaining = [r for r in rows if r["id"] != credential_id]
         options = {**options, key: remaining, "other_credential_slots": unavailable}
         try:
