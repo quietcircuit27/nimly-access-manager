@@ -10,8 +10,8 @@ from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
 from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id
-from .events import HISTORY_LIMIT
-from .pin_ops import get_runtime, submit, resolve_uncertain
+from .events import HISTORY_LIMIT, history_for_display
+from .pin_ops import get_runtime, submit, resolve_uncertain, verification_wait
 from .slot_allocator import SLOT_RANGES
 from .people import (PersonError, credential_target, door_profiles, options_for_display,
                      people, remove_person, save_person, with_access)
@@ -63,7 +63,8 @@ def _status(hass, entry):
         "present": entry.data.get("ieee_address") in (runtime or {}).get("inventory", {}),
         **discovery_status(hass, entry),
         "entry_id": entry.entry_id,
-        "unlock_history": runtime.get("unlock_history") if runtime else None,
+        "unlock_history": history_for_display(runtime["unlock_history"], entry.options, people(hass))
+                          if runtime and "unlock_history" in runtime else None,
         "history_limit": HISTORY_LIMIT,
         "locks": [
             {
@@ -89,6 +90,7 @@ def _status(hass, entry):
         "last_rfid_event": runtime.get("last_rfid_event") if runtime else None,
         "rfid_operation": entry.options.get("rfid_operation"),
         "pin_blocked": bool(runtime and (runtime.get("blocked_operation") or runtime.get("expiry_hold"))),
+        "pin_verify_wait": verification_wait(runtime["blocked_operation"]) if runtime and runtime.get("blocked_operation") else None,
         "expiry_job": entry.options.get("expiry_job"),
         "profile_delete_intent": entry.options.get("profile_delete_intent"),
         "expiry_diagnostics": entry.options.get("expiry_diagnostics", []),
@@ -421,7 +423,14 @@ async def ws_pin_resolve(hass, connection, msg):
         return
     result = resolve_uncertain(hass, entry, success=msg["success"])
     if result:
-        connection.send_error(msg["id"], result, "Cannot resolve yet: " + result)
+        if result == "cooldown_active":
+            remaining = verification_wait(get_runtime(hass, entry)["blocked_operation"])
+            message = f"Väntar fortfarande på låsets kvittens. Manuell kontroll blir tillgänglig om {remaining} s."
+        elif result == "nothing_to_resolve":
+            message = "Ingen PIN-ändring väntar på manuell kontroll. Uppdatera panelen för att se aktuell status."
+        else:
+            message = "Låset är inte tillgängligt i Nimly Access just nu."
+        connection.send_error(msg["id"], result, message)
         return
     job = dict(entry.options.get("expiry_job") or {})
     if job.get("state") == "uncertain":

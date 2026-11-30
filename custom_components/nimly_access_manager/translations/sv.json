@@ -28,7 +28,7 @@
       },
       "pin_delete": {
         "title": "Radera PIN på vald plats",
-        "description": "Bara kodplatser som fått kvittens efter skapande med denna integration kan väljas. Verifiera borttagning fysiskt.",
+        "description": "Välj en tidigare kvitterad PIN-plats. Låsets kvittens uppdaterar statusen i Nimly Access.",
         "data": {
           "slot": "PIN-plats",
           "confirm": "Jag vill radera PIN-koden på den valda platsen"
@@ -36,7 +36,7 @@
       },
       "profile_pin_add": {
         "title": "Profil: skapa eller byt PIN",
-        "description": "Välj profil. Koden skickas till profilens plats i låset. OBS: Kan skriva över en befintlig kod. PIN lagras inte av integrationen. Bekräfta operationen i statussensorn och testa vid öppen dörr.",
+        "description": "Välj användare. En befintlig kod på platsen kan skrivas över. Låsets kvittens uppdaterar statusen i Nimly Access.",
         "data": {
           "profile_id": "Tillträdesprofil / PIN-plats",
           "pin": "Ny PIN (4–8 siffror, utan inledande nolla)",
@@ -45,7 +45,7 @@
       },
       "profile_pin_delete": {
         "title": "Profil: återkalla PIN",
-        "description": "Endast PIN-platser som fått en matchande kvittens när de programmerades via profilflödet får raderas här. En timeout betyder inte att PIN verkligen raderats. Verifiera alltid med öppen dörr.",
+        "description": "Välj användaren vars PIN ska raderas. Låsets kvittens uppdaterar statusen i Nimly Access.",
         "data": {
           "profile_id": "Tillträdesprofil",
           "confirm": "Jag vill återkalla den valda profilens kod"
@@ -76,7 +76,7 @@
     "abort": {
       "no_profiles": "Skapa först en användare i Nimly Access.",
       "cancelled": "Ingen ändring gjordes.",
-      "pin_submitted": "Kommandot skickades. Detta betyder inte att koden är sparad eller raderad! Kontrollera status-sensorn och testa fysiskt.",
+      "pin_submitted": "PIN-begäran har skickats. Du kan följa kvittensen i Nimly Access.",
       "no_test_slots": "Det finns inga bekräftade PIN-koder att radera här.",
       "no_managed_profiles": "Det finns inga verifierat hanterade profilkoder att återkalla.",
       "physical_access_remaining": "Avsluta personens brickor och fingeravtryck i Nimly Access först.",

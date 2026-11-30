@@ -240,7 +240,7 @@ class NimlyAccessPanel extends HTMLElement {
       const global = ['nimly_access_manager/profile_save', 'nimly_access_manager/person_remove'].includes(command.type);
       const result = await this._hass.callWS(global ? command : {entry_id:this.data.entry_id, ...command});
       this.notice = command.type === 'nimly_access_manager/pin_submit'
-        ? 'Kommando skickat. Vänta på kvittens och testa vid dörren.'
+        ? 'PIN-begäran skickades till låset.'
         : command.type === 'nimly_access_manager/profile_delete'
         ? (result.awaiting_ack ? 'Väntar på att låset kvitterar PIN-raderingen.' : 'Dörrens åtkomstuppgifter har tagits bort.')
         : 'Uppgifterna sparades.';
@@ -481,7 +481,7 @@ class NimlyAccessPanel extends HTMLElement {
     const check = success ? 'verifierat att operationen genomfördes' : 'verifierat att operationen INTE genomfördes';
     this.run({type:'nimly_access_manager/pin_resolve',success,confirm:true},
       `Bekräfta först fysisk kontroll med öppen dörr. Har du ${check} för ${action} på plats ${pin.slot}? ` +
-      'Detta skickar inget nytt låskommando. Minst två minuter måste ha passerat.');
+      'Resultatet sparas för den här dörren.');
   }
   armExpiry(id) {
     const p = (this.data?.profiles||[]).find(x => x.id === id);
@@ -527,19 +527,35 @@ class NimlyAccessPanel extends HTMLElement {
     if (!history) return heading + '<div class="diagnostic-body">Väntar på Nimly-integrationen.</div></details>';
     const names = new Map(this.people.map(p => [p.id, p.name]));
     for (const row of history) {
-      if (row.profile_id && !names.has(row.profile_id)) names.set(row.profile_id, row.profile_name);
+      const id = row.profile_id ?? row.pin_reference?.id;
+      const name = row.profile_name ?? row.pin_reference?.name;
+      if (id && name && !names.has(id)) names.set(id, name);
     }
     if (this.historyPerson !== 'unknown' && !names.has(this.historyPerson)) this.historyPerson = '';
     const selected = this.historyPerson;
-    const matches = history.filter(row => !selected || (row.profile_id || 'unknown') === selected);
+    const matches = history.filter(row => !selected || (selected === 'unknown'
+      ? !row.profile_id : (row.profile_id ?? row.pin_reference?.id) === selected));
+    const userCell = row => {
+      if (row.profile_name) return escapeHtml(row.profile_name);
+      if (row.pin_reference) {
+        const basis = row.pin_reference.source === 'door' ? 'Tilldelad PIN-plats · ej kvitterad'
+          : 'Matchar appens användar-ID · PIN-koppling saknas på dörren';
+        return `${escapeHtml(row.pin_reference.name)}<br><small>${basis}</small>`;
+      }
+      if (row.current_pin_reference) {
+        const basis = row.current_pin_reference.source === 'door' ? 'PIN-platsen tillhör i dag' : 'Appens användar-ID tillhör i dag';
+        return `Okänd vid upplåsningen<br><small>${basis} ${escapeHtml(row.current_pin_reference.name)}</small>`;
+      }
+      return 'Okänd användare';
+    };
     const timeZone = this._hass.config.time_zone;
     const format = new Intl.DateTimeFormat('sv-SE', {timeZone, dateStyle:'short', timeStyle:'medium'});
     const option = (id, name) => `<option value="${escapeHtml(id)}" ${selected === id ? 'selected' : ''}>${escapeHtml(name)}</option>`;
     return `${heading}<div class="diagnostic-body"><div class="people-shell-head">
-      <label>Användare <select data-history-person>${option('', 'Alla')}${[...names].sort((a,b) => a[1].localeCompare(b[1],'sv')).map(([id,name]) => option(id,name)).join('')}${option('unknown','Okänd användare')}</select></label></div>
+      <label>Användare <select data-history-person>${option('', 'Alla')}${[...names].sort((a,b) => a[1].localeCompare(b[1],'sv')).map(([id,name]) => option(id,name)).join('')}${option('unknown','Okänd eller obekräftad')}</select></label></div>
       <p class="muted">De senaste ${escapeHtml(this.data.history_limit)} upplåsningarna på dina dörrar. Tid i ${escapeHtml(timeZone)}.</p>
       ${matches.length ? `<div class="diag-table-wrap"><table><thead><tr><th>Tid</th><th>Användare</th><th>Dörr</th><th>Metod</th><th>Plats</th></tr></thead>
-      <tbody>${matches.slice(0, this.historyCount).map(row => `<tr><td><time datetime="${escapeHtml(row.at)}">${escapeHtml(format.format(new Date(row.at)))}</time></td><td>${escapeHtml(row.profile_name || 'Okänd användare')}</td><td>${escapeHtml(row.door)}</td><td>${escapeHtml(unlockMethods[row.method] || 'Okänd')}</td><td>${escapeHtml(row.user_slot ?? '–')}</td></tr>`).join('')}</tbody></table></div>` : '<p>Inga registrerade upplåsningar för det här urvalet.</p>'}
+      <tbody>${matches.slice(0, this.historyCount).map(row => `<tr><td><time datetime="${escapeHtml(row.at)}">${escapeHtml(format.format(new Date(row.at)))}</time></td><td>${userCell(row)}</td><td>${escapeHtml(row.door)}</td><td>${escapeHtml(unlockMethods[row.method] || 'Okänd')}</td><td>${escapeHtml(row.user_slot ?? '–')}</td></tr>`).join('')}</tbody></table></div>` : '<p>Inga registrerade upplåsningar för det här urvalet.</p>'}
       ${matches.length > this.historyCount ? '<button data-history-more>Visa fler upplåsningar</button>' : ''}</div></details>`;
   }
   renderDialog() {
@@ -651,7 +667,7 @@ class NimlyAccessPanel extends HTMLElement {
     return `<section class="modal"><h2>${add?'Programmera PIN':'Återkalla PIN'}</h2>
       <p><strong>${escapeHtml(p.name)}</strong> · ${escapeHtml(this.data.lock_name)} · användarplats ${escapeHtml(p.slot)}</p>
       ${add?'<label>Ny PIN (visas inte)<input id="pin-input" type="password" inputmode="numeric" autocomplete="new-password" placeholder="4–8 siffror (enligt låsets gränser)"></label>':''}
-      <p class="warning">${add?'Befintlig kod på denna plats kan skrivas över.':'För äldre koder måste du själv kontrollera att platsnumret hör till rätt person.'} Kommandon kan få timeout även om de lyckats. Verifiera alltid fysiskt med öppen dörr.</p>
+      <p class="warning">${add?'Befintlig kod på denna plats kan skrivas över.':'För äldre koder måste du själv kontrollera att platsnumret hör till rätt person.'} Panelen uppdateras automatiskt när låset kvitterar ändringen.</p>
       <div class="actions"><button data-act="cancel">Avbryt</button><button class="${add?'primary':'danger'}" data-act="submitpin">${add?'Skicka PIN':'Radera PIN'}</button></div>
     </section>`;
   }
@@ -842,13 +858,27 @@ class NimlyAccessPanel extends HTMLElement {
         ${members.length ? `<div class="people-grid">${members.map(renderProfileTile).join('')}</div>${expanded ? renderExpandedProfile(expanded) : ''}` : '<p class="empty-group">Inga användare i den här gruppen.</p>'}
       </section>`;
     }).join('');
+    const renderPinAlert = (door, pin) => {
+      const operation = pin.kind === 'delete' ? 'Radering' : 'Programmering';
+      const title = `${operation} av PIN på plats ${escapeHtml(padSlot(pin.slot))}`;
+      const wait = door.pin_verify_wait;
+      if (pin.state === 'awaiting_ack' || wait > 0) {
+        return `<section class="system-alert"><strong>${title}</strong><p>Väntar på låsets kvittens.</p>
+          ${wait > 0 ? `<p class="fine">Om kvittensen uteblir kan du bekräfta resultatet manuellt om cirka ${escapeHtml(wait)} s.</p>` : ''}</section>`;
+      }
+      const deleting = pin.kind === 'delete';
+      return `<section class="system-alert"><strong>${title} · kvittens saknas</strong>
+        <p>Prova ${deleting ? 'den tidigare' : 'den nya'} koden med öppen dörr och välj vad som hände.</p>
+        <div class="actions"><button data-verify="${deleting ? 'no' : 'yes'}">Koden låser upp</button>
+        <button data-verify="${deleting ? 'yes' : 'no'}">Koden avvisas</button></div></section>`;
+    };
     const renderDoorAlerts = d => {
-      const {pin, expiry, blocked, uncertain, deleting} = doorState(d);
+      const {pin, expiry, blocked, deleting} = doorState(d);
       if (!(expiry || blocked || d.rfid_operation || deleting || (d.inventory_received && !d.present))) return '';
       return `<section data-door-entry="${escapeHtml(d.entry_id)}"><h2>${escapeHtml(d.lock_name)}</h2>
       ${d && !d.discovery_only && d.inventory_received && !d.supported && !d.present ? '<p class="muted">Det valda låset saknas i den senaste enhetslistan från Zigbee2MQTT.</p>' : ''}
       ${expiry?`<section class="system-alert"><strong>Tidsstyrd engångsåterkallelse · ${escapeHtml(expiry.state)}</strong><p class="warning">Plats ${escapeHtml(expiry.slot)} · planerat slut ${escapeHtml(expiry.end)} (Stockholm). ${expiry.state==='armed'?'Koden fungerar tills sluttiden.':expiry.state==='submitted'?'Raderingskommando har försökts. Väntar på kvittens.':expiry.state==='confirmed'?'Radering kvitterad eller fysiskt verifierad.':expiry.state==='uncertain'?'Koden kan fortfarande fungera. Kontrollera vid dörren.':'Koden kan fortfarande fungera och måste återkallas manuellt.'}</p><div class="actions">${expiry.state==='uncertain'?'<button data-expiry-reconcile="yes">Verifierad: fungerar inte</button><button data-expiry-reconcile="no">Verifierad: fungerar</button>':''}${['armed','confirmed','failed_open'].includes(expiry.state)?'<button data-act="expiry-clear">'+(expiry.state==='armed'?'Avbryt automatisk radering':'Avsluta ärendet')+'</button>':''}</div></section>`:''}
-      ${blocked && !expiry?`<section class="system-alert"><strong>${uncertain?'PIN-operation med okänt utfall':'PIN-operation pågår'}</strong><p class="warning">${uncertain?'Kontrollera på plats att den förväntade PIN-ändringen lyckades eller inte lyckades. Skicka inte om kommandot.':'Väntar på kvittens från låset. Gör inga nya PIN-ändringar.'}</p>${uncertain?'<div class="actions"><button data-verify="yes">Verifierad: genomförd</button><button data-verify="no">Verifierad: ej genomförd</button></div>':''}</section>`:''}
+      ${(blocked && !expiry) || (expiry?.state === 'failed_open' && (d.pin_verify_wait != null || pin.state === 'awaiting_ack')) ? renderPinAlert(d, pin) : ''}
       ${d?.rfid_operation ? `<section class="system-alert"><strong>RFID-radering kräver fysisk kontroll</strong><p class="warning">Plats ${escapeHtml(d.rfid_operation.slot)} · ${escapeHtml(d.rfid_operation.state)}. Vänta minst två minuter och testa med öppen dörr.</p><div class="actions"><button data-rfid-resolve="yes">Verifierad: brickan fungerar inte</button><button data-rfid-resolve="no">Verifierad: brickan fungerar</button></div></section>`:''}
       ${deleting?`<section class="system-alert"><strong>Återkallelse av dörråtkomst pågår</strong><p class="warning">Radering av kodplats ${escapeHtml(deleting.slot)} har begärts. Väntar på kvittens eller fysisk verifiering av PIN-raderingen.</p><div class="actions"><button data-act="cancel-delete" ${blocked?'disabled':''}>Avbryt borttagningsbegäran</button></div></section>`:''}
       </section>`;
@@ -879,7 +909,7 @@ class NimlyAccessPanel extends HTMLElement {
       .device-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}.device-controls select{font:inherit;max-width:100%}.history{margin-top:18px}.history select{max-width:100%;font:inherit;color:inherit;background:var(--card-background-color,#fff)}.history [data-history-more]{margin-top:10px}
       @media(max-width:650px){.wrap{padding:14px 10px 58px}header{align-items:center}h1{font-size:23px}.header-actions .lock-summary{display:none}.people-shell{padding:14px 10px}.people-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.person-tile{padding:10px 2px}.person-avatar{width:76px;height:76px}.profile-expanded{padding:12px}.expanded-head{align-items:center}.expanded-head-actions .status-pill{display:none}.access-facts{grid-template-columns:1fr}.access-actions button{flex:1 1 calc(50% - 7px)}.diag-grid{grid-template-columns:repeat(2,1fr)}.profile-tech dl{grid-template-columns:1fr}.dateparts{grid-template-columns:1fr 1fr}.dateparts label:first-of-type{grid-column:1/-1}}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b4</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b5</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}

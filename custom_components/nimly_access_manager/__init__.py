@@ -22,7 +22,7 @@ from .safe_data import filter_state
 from .events import HISTORY_LIMIT, append_unlock, normalized_event
 from .enrollment import observe_unlock
 from .profiles import with_identity
-from .people import DIRECTORY, setup_people, options_for_display
+from .people import DIRECTORY, setup_people, options_for_display, people
 from .pin_ops import acknowledge
 from .profile_cleanup import finish_profile_removal
 from .pin_inventory import put_empty_note
@@ -52,7 +52,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b4",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b5",
         require_admin=True,
     )
     return True
@@ -75,6 +75,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     event_lock_id = lock_id(entry)
     alert_id = "nimly_expiry_attention" if entry.data.get("legacy") else f"nimly_expiry_attention_{entry.entry_id}"
     interrupted = dict(entry.options.get("pin_inflight") or {})
+    if interrupted and not isinstance(interrupted.get("started_at"), (int, float)):
+        # A legacy marker without a send time cannot establish that a reply is fresh.
+        interrupted["manual_only"] = True
+        interrupted["started_at"] = time()
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "pin_inflight": interrupted})
     state.update({"lock": {"telemetry": {}, "metadata": {}}, "pending": None, "blocked_operation": interrupted or None, "pin_status": ({"state": "uncertain_after_restart", "slot": interrupted.get("slot"), "kind": interrupted.get("kind")} if interrupted else {"state": "idle", "slot": None, "kind": None}), "test_slots": set(entry.options.get("test_slots", [])), "last_rfid_event": None})
     last_event = None  # (action, method, user_slot, monotonic time)
     store = _history_store(hass, entry)
@@ -129,9 +134,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if acknowledged is not None and acknowledged[2] == "delete":
                 new_options = finish_profile_removal(new_options, acknowledged[0], acknowledged[1])
             job = dict(new_options.get("expiry_job") or {})
-            expiry_ack = (job.get("state") == "submitted" and receipt == ("delete", job.get("slot"))
+            expiry_ack = (job.get("state") in ("submitted", "uncertain") and receipt == ("delete", job.get("slot"))
                           and acknowledged and acknowledged[0] == job.get("profile_id"))
             if expiry_ack:
+                state["expiry_hold"] = False
                 job["state"] = "confirmed"
                 job["confirmed_at"] = time()
                 new_options["expiry_job"] = job
@@ -163,7 +169,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         event = with_identity(event, options_for_display(hass, entry))
         if event["action"] == "unlock":
             at = datetime.now(timezone.utc).isoformat()
-            history = append_unlock(state["unlock_history"], event, at)
+            history = append_unlock(state["unlock_history"], event, at, entry.options, people(hass))
             state["unlock_history"] = history
             store.async_delay_save(lambda: history, 0)
             event.update(at=at, entry_id=entry.entry_id, lock_name=lock_name(entry))

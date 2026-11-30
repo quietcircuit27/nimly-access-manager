@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b4**
+Current packaged version: **1.0.0b5**
 
 ## Adding locks
 
@@ -44,8 +44,11 @@ access leaves the person and their reserved ID in the app. To release the ID,
 choose **Redigera användare → Ta bort användare** after removing all door access.
 
 Nimly Code and Code Pro support PIN setup when Zigbee2MQTT exposes PIN management.
-The panel waits for the selected door's matching acknowledgement. If it times
-out, use the physical verification flow. Both models support guided enrollment
+A live PIN-added, PIN-changed or PIN-deleted event matching the door, operation
+and slot confirms the change automatically. After a timeout, the panel still
+accepts a matching late event during the two-minute waiting period measured
+from the request. If the result remains unknown, test the code at the door
+and record the outcome in the panel. Both models support guided enrollment
 of a tag at the door. Fingerprint enrollment requires Code Pro.
 
 ## Unlock history and notifications
@@ -54,9 +57,13 @@ Open **Nimly Access → Händelselogg** to expand the last 200 observed unlocks 
 Each row shows the reception time in Home Assistant's time zone, the profile name at
 that time, the door, the method and the reported user slot. Use the person filter to see one
 user's unlocks. History survives restarts and upgrades.
-Unmatched slots and remote unlocks appear under **Okänd användare**. A PIN slot
-requires a confirmed owner. An RFID or fingerprint slot requires a matching
-credential for that method, including previously linked RFID credentials.
+For a PIN unlock, the log looks up the door's assigned PIN slot first. If the
+lock has yet to confirm programming, the name is labelled **Tilldelad PIN-plats ·
+ej kvitterad**. On a door without a PIN assignment, a matching central user ID
+is labelled separately. The log saves these names at the time of the unlock.
+Older unidentified PIN rows may show today's mapping underneath the original
+result. Only a confirmed PIN owner triggers a personal notification. RFID and
+fingerprint unlocks use their own credential slots on the reporting door.
 
 Open a profile and select **Ändra notis**. Choose a Home Assistant notification
 or a mobile device registered with the Companion App. On the first opt-in, the

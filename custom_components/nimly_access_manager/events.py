@@ -5,15 +5,32 @@ No PIN values, stale last_* fields or raw MQTT messages are propagated.
 
 from __future__ import annotations
 
+from .profiles import pin_slot_reference
+
 VALID_ACTIONS = {"lock", "unlock"}
 VALID_METHODS = {"keypad", "rfid", "fingerprintsensor", "unattributed", "zigbee", "self", "unknown"}
 HISTORY_LIMIT = 200
 
 
-def append_unlock(history: list, event: dict, at: str) -> list:
+def append_unlock(history: list, event: dict, at: str, options: dict, directory: dict) -> list:
     """Keep a snapshot of the identity at the time of each observed unlock."""
     row = {key: event.get(key) for key in ("lock_id", "method", "user_slot", "profile_id", "profile_name")}
+    if row["method"] == "keypad" and not row["profile_id"]:
+        # A saved null also records that there was no mapping at the time.
+        row["pin_reference"] = pin_slot_reference(row["user_slot"], options, directory)
     return [{"at": at, **row}, *history[:HISTORY_LIMIT - 1]]
+
+
+def history_for_display(history, options, directory):
+    """Show today's mapping separately on older PIN rows missing an identity snapshot."""
+    rows = []
+    for row in history:
+        if row.get("method") == "keypad" and not row.get("profile_id") and "pin_reference" not in row:
+            current = pin_slot_reference(row.get("user_slot"), options, directory)
+            if current:
+                row = {**row, "current_pin_reference": current}
+        rows.append(row)
+    return rows
 
 
 def normalized_event(safe: dict, lock_id: str) -> dict | None:

@@ -13,6 +13,38 @@ def match_profile(options: dict, slot: int | None) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def pin_slot_reference(slot, options, directory):
+    """Describe the app's slot mapping for the log, independently of lock receipts."""
+    if type(slot) is not int or slot < 1:
+        return None
+    key = str(slot)
+    if key in options.get("empty_slot_notes", {}):
+        return None
+    refs = options.get("door_access", [])
+    assigned = [ref["id"] for ref in refs if ref.get("slot") == slot]
+    owner = options.get("managed_slots", {}).get(key)
+    if assigned:
+        if len(assigned) != 1 or owner not in (None, assigned[0]):
+            return None
+        person = directory.get(assigned[0])
+        source = "door"
+    else:
+        test_slots = options.get("test_slots", [])
+        if owner is not None or slot in test_slots or key in test_slots:
+            return None
+        candidates = [p for p in directory.values() if p["user_id"] == slot]
+        if len(candidates) != 1:
+            return None
+        person = candidates[0]
+        # A different legacy PIN slot on this door takes precedence over the app ID.
+        if any(ref["id"] == person["id"] and ref.get("slot") is not None for ref in refs):
+            return None
+        source = "directory"
+    if person is None:
+        return None
+    return {"id": person["id"], "name": person["name"], "source": source}
+
+
 def with_identity(event: dict, options: dict) -> dict:
     """Attribute PIN and explicitly linked RFID slots without cross-method leakage."""
     updated = dict(event)

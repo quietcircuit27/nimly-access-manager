@@ -93,6 +93,65 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
     def send(self, retained=False, **payload):
         self.receive(SimpleNamespace(retain=retained, payload=json.dumps(payload)))
 
+    async def test_programming_event_updates_pin_without_manual_confirmation(self):
+        error = await self.app.submit(self.hass, self.entry, 12, "add", "4321", profile_id="b")
+        self.assertIsNone(error)
+        self.send(action="pin_code_changed", action_user=12, retained=True)
+        self.send(action="pin_code_changed", action_user=11)
+        self.send(action="pin_code_deleted", action_user=12)
+        self.send(last_successful_pincode_save=1000, action_user=12)
+        self.assertEqual(self.runtime["pin_status"]["state"], "awaiting_ack")
+        self.send(action="pin_code_changed", action_user=12)
+        self.assertEqual(self.runtime["pin_status"]["state"], "acknowledged")
+        self.assertEqual(self.entry.options["managed_slots"]["12"], "b")
+        self.assertNotIn("pin_inflight", self.entry.options)
+        self.assertFalse(self.app.websocket_api._status(self.hass, self.entry)["pin_blocked"])
+        self.app.mqtt.async_publish.assert_awaited_once()
+
+    async def test_late_lock_reply_clears_cooldown_without_resending(self):
+        api = self.app.websocket_api
+        ops = self.app.pin_ops
+        self.entry.options["expiry_job"] = {"state":"submitted", "slot":11, "profile_id":"a"}
+        with patch.object(ops, "time", return_value=1000), patch.object(ops, "TIMEOUT_SECONDS", 0):
+            self.assertIsNone(await self.app.submit(self.hass, self.entry, 11, "delete", profile_id="a", scheduled=True))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        self.assertEqual(self.runtime["pin_status"]["state"], "uncertain_timeout")
+        self.entry.options["expiry_job"]["state"] = "uncertain"
+        self.runtime["expiry_hold"] = True
+        with patch.object(ops, "time", return_value=1045.1):
+            status = api._status(self.hass, self.entry)
+            self.assertEqual(status["pin_verify_wait"], 75)
+            conn = Mock()
+            await api.ws_pin_resolve(self.hass, conn, {"id":1, "entry_id":"home", "success":True, "confirm":True})
+            self.assertEqual(conn.send_error.call_args.args[1], "cooldown_active")
+            self.assertIn("75 s", conn.send_error.call_args.args[2])
+            self.send(action="pin_code_deleted", action_user=11, retained=True)
+            self.send(action="pin_code_changed", action_user=11)
+            self.assertTrue(self.runtime["blocked_operation"])
+            self.send(action="pin_code_deleted", action_user=11)
+        self.assertNotIn("11", self.entry.options["managed_slots"])
+        self.assertEqual(self.entry.options["expiry_job"]["state"], "confirmed")
+        self.assertFalse(api._status(self.hass, self.entry)["pin_blocked"])
+        self.assertIsNone(api._status(self.hass, self.entry)["pin_verify_wait"])
+        self.app.mqtt.async_publish.assert_awaited_once()
+
+    async def test_manual_confirmation_available_only_after_wait(self):
+        ops = self.app.pin_ops
+        api = self.app.websocket_api
+        self.app.mqtt.async_publish.side_effect = OSError()
+        with patch.object(ops, "time", return_value=1000):
+            self.assertEqual(await self.app.submit(self.hass, self.entry, 12, "add", "4321", profile_id="b"), "publish_uncertain")
+        with patch.object(ops, "time", return_value=1120):
+            self.send(action="pin_code_added", action_user=12)
+            self.assertEqual(api._status(self.hass, self.entry)["pin_verify_wait"], 0)
+            conn = Mock()
+            await api.ws_pin_resolve(self.hass, conn, {"id":1, "entry_id":"home", "success":False, "confirm":True})
+        conn.send_error.assert_not_called()
+        self.assertFalse(api._status(self.hass, self.entry)["pin_blocked"])
+        self.assertNotIn("12", self.entry.options["managed_slots"])
+        self.app.mqtt.async_publish.assert_awaited_once()
+
     async def test_add_discovered_lock_and_keep_door_events_separate(self):
         other = {**self.front, "friendly_name": "Garage", "ieee_address": "0x00000000000000bb"}
         lamp = {**other, "friendly_name": "Lamp", "ieee_address": "0x00000000000000cc", "model_id": "Bulb"}
@@ -141,6 +200,9 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((garage_event["lock_id"], garage_event["entry_id"]), (other["ieee_address"], "garage"))
         self.assertNotIn("profile_id", garage_event)
         self.assertEqual((home_event["lock_id"], home_event["profile_name"]), ("huvudentre", "Anna"))
+        row = api._status(self.hass, garage)["unlock_history"][0]
+        self.assertEqual(row["pin_reference"], {"id":"a", "name":"Anna", "source":"directory"})
+        self.assertNotIn("notify_target", garage_event)
         self.assertEqual(len(api._status(self.hass, garage)["unlock_history"]), 1)
         self.assertEqual(len(api._status(self.hass, self.entry)["unlock_history"]), 1)
         self.app.mqtt.async_publish.assert_not_awaited()
@@ -174,9 +236,16 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.send(action="pin_code_added", action_user=11)
         self.assertNotIn("managed_slots", garage.options)
         receive = self.subscription("Groventré")
+        # A live PIN unlock can precede the programming receipt on this door.
+        receive(SimpleNamespace(retain=False, payload='{"action":"unlock","action_user":11,"action_source_name":"keypad"}'))
+        self.assertEqual(api._status(self.hass, garage)["unlock_history"][0]["pin_reference"],
+                         {"id":"a", "name":"Anna A", "source":"door"})
+        self.assertNotIn("managed_slots", garage.options)
+        self.assertNotIn("profile_id", self.hass.bus.async_fire.call_args.args[1])
         receive(SimpleNamespace(retain=False, payload='{"action":"pin_code_added","action_user":11}'))
         self.assertEqual(garage.options["managed_slots"], {"11": "a"})
         self.assertEqual(self.entry.options["managed_slots"], {"11": "a"})
+        receive(SimpleNamespace(retain=False, payload='{"action":"lock","action_source_name":"self"}'))
         receive(SimpleNamespace(retain=False, payload='{"action":"unlock","action_user":11,"action_source_name":"keypad"}'))
         self.assertEqual(api._status(self.hass, garage)["unlock_history"][0]["profile_name"], "Anna A")
         self.assertEqual(api._status(self.hass, self.entry)["unlock_history"], [])
@@ -391,6 +460,50 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             row = self.runtime["unlock_history"][0]
             self.assertEqual(row["profile_name"], expected)
             self.assertEqual("notify_target" in self.hass.bus.async_fire.call_args.args[1], expected == "Anna")
+
+    def test_history_preserves_pin_mapping_at_unlock_and_labels_older_rows_separately(self):
+        api = self.app.websocket_api
+        self.send(action="unlock", action_source_name="keypad", action_user=12)
+        self.send(action="unlock", action_source_name="keypad", action_user=25)
+        self.send(action="unlock", action_source_name="rfid", action_user=12)
+        self.send(action="unlock", action_source_name="fingerprintsensor", action_user=12)
+        history = self.runtime["unlock_history"]
+        legacy = {"at":"2026-11-30T22:30:09Z", "lock_id":"huvudentre", "profile_id":None,
+                  "profile_name":None, "method":"keypad", "user_slot":12}
+        history.append(legacy)
+        directory = api.people(self.hass)
+        directory["b"]["name"] = "Nytt namn"
+        directory["later"] = {"id":"later", "user_id":25, "name":"Senare användare"}
+        finger, tag, unassigned, assigned, old = api._status(self.hass, self.entry)["unlock_history"]
+        for row in (finger, tag):
+            self.assertNotIn("pin_reference", row)
+            self.assertNotIn("current_pin_reference", row)
+        self.assertIsNone(unassigned["pin_reference"])
+        self.assertNotIn("current_pin_reference", unassigned)
+        self.assertEqual(assigned["pin_reference"], {"id":"b", "name":"Bo", "source":"door"})
+        self.assertEqual(old["current_pin_reference"], {"id":"b", "name":"Nytt namn", "source":"door"})
+        self.assertIsNone(old["profile_id"])
+        self.assertNotIn("current_pin_reference", legacy)
+        self.assertEqual(self.store.async_delay_save.call_args.args[0]()[3]["pin_reference"]["name"], "Bo")
+
+    def test_door_slot_overrides_global_id_and_conflicts_stay_unknown(self):
+        unlock = dict(action="unlock", action_source_name="keypad", action_user=11)
+        self.entry.options["door_access"] = [{"id":"b", "slot":11}, {"id":"a", "slot":14}]
+        self.entry.options["managed_slots"] = {}
+        self.send(**unlock)
+        self.assertEqual(self.runtime["unlock_history"][0]["pin_reference"]["id"], "b")
+        self.entry.options["managed_slots"] = {"11":"a"}
+        self.send(action="lock", action_source_name="self")
+        self.send(**unlock)
+        self.assertIsNone(self.runtime["unlock_history"][0]["pin_reference"])
+        self.entry.options["door_access"] = [{"id":"a", "slot":14}]
+        self.entry.options["managed_slots"] = {}
+        self.send(action="lock", action_source_name="self")
+        self.send(**unlock)
+        self.assertIsNone(self.runtime["unlock_history"][0]["pin_reference"])
+        self.entry.options["empty_slot_notes"] = {"12":{"source":"ack", "profile_id":"b"}}
+        self.send(**{**unlock, "action_user":12})
+        self.assertIsNone(self.runtime["unlock_history"][0]["pin_reference"])
 
     async def test_capacity_reload_and_profile_deletion(self):
         for slot in range(1, 206):

@@ -109,6 +109,27 @@ test('expiry diagnostics show the recorded PIN owner and explain lock acknowledg
   assert.doesNotMatch(table, /Nuvarande ägare|<Anna>/);
 });
 
+test('one person filter covers both doors and never dates a current slot lookup back to an old unlock', () => {
+  const {panel} = setup();
+  const at = '2026-11-30T22:30:09Z';
+  const row = {at, method:'keypad', user_slot:3, profile_id:null, profile_name:null};
+  const ref = {id:'j', name:'<Johan>', source:'door'};
+  const front = {...panel.data, lock_name:'Huvudentré', unlock_history:[{...row, profile_id:'j', profile_name:'Johan'}]};
+  const back = {...panel.data, lock_name:'Groventré', unlock_history:[
+    {...row, pin_reference:ref}, {...row, current_pin_reference:{...ref, name:'Dagens ägare'}}]};
+  panel.overview = {people:[{id:'j', name:'Johan'}], doors:[front, back]};
+  panel.historyPerson = 'j';
+  let html = panel.renderHistory();
+  assert.match(html, /<td>Johan<\/td><td>Huvudentré/);
+  assert.match(html, /&lt;Johan&gt;<br><small>Tilldelad PIN-plats · ej kvitterad<\/small><\/td><td>Groventré/);
+  assert.doesNotMatch(html, /Dagens ägare|<Johan>/);
+  panel.historyPerson = '';
+  back.unlock_history[0].pin_reference = {...ref, source:'directory'};
+  html = panel.renderHistory();
+  assert.match(html, /Matchar appens användar-ID · PIN-koppling saknas på dörren/);
+  assert.match(html, /Okänd vid upplåsningen<br><small>PIN-platsen tillhör i dag Dagens ägare/);
+});
+
 test('history stays collapsed or expanded when the panel refreshes', () => {
   const {panel} = setup();
   const root = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
@@ -123,6 +144,31 @@ test('history stays collapsed or expanded when the panel refreshes', () => {
   root.querySelector = selector => selector === '[data-history]' ? {open:false} : null;
   render();
   assert.match(root.innerHTML, /data-history\s*><summary>Händelselogg/);
+});
+
+test('PIN confirmation appears only when the lock reply is still missing after the wait', () => {
+  const {panel} = setup();
+  panel.bindEvents = () => {};
+  panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
+  const render = () => {
+    Panel.prototype.render.call(panel);
+    return panel.shadowRoot.innerHTML;
+  };
+  panel.data.pin_status = {state:'awaiting_ack', kind:'add', slot:3};
+  assert.match(render(), /Programmering av PIN på plats 003/);
+  assert.doesNotMatch(render(), /data-verify=/);
+  panel.data.pin_status.state = 'uncertain_timeout';
+  panel.data.pin_blocked = true;
+  panel.data.pin_verify_wait = 74;
+  assert.match(render(), /cirka 74 s/);
+  assert.doesNotMatch(render(), /data-verify=/);
+  panel.data.pin_verify_wait = 0;
+  assert.match(render(), /data-verify="yes">Koden låser upp/);
+  panel.data.pin_status.kind = 'delete';
+  assert.match(render(), /data-verify="yes">Koden avvisas/);
+  panel.data.pin_status.state = 'acknowledged';
+  panel.data.pin_blocked = false;
+  assert.doesNotMatch(render(), /data-verify=|kvittens saknas/);
 });
 
 test('profile sections keep independent open states across refreshes, profiles and locks', async () => {

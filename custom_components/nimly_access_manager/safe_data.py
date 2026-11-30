@@ -3,7 +3,7 @@ from __future__ import annotations
 
 NUMERIC = {"battery", "num_pin_users", "min_pin_length", "max_pin_length", "linkquality", "voltage", "auto_relock_time", "action_user"}
 STATUS = {"state", "lock_state", "last_unlock_source", "last_lock_source", "last_unlock_user", "last_lock_user", "action_source_name", "action"}
-ALLOWED_ACTIONS = {"lock", "unlock", "pin_code_added", "pin_code_deleted"}
+ALLOWED_ACTIONS = {"lock", "unlock", "pin_code_added", "pin_code_changed", "pin_code_deleted"}
 ALLOWED_SOURCES = {"zigbee", "keypad", "fingerprintsensor", "rfid", "unattributed", "self", "unknown"}
 
 def filter_state(payload: object) -> dict:

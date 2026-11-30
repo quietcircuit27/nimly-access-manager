@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from time import monotonic, time
-from uuid import uuid4
+from math import ceil
+from time import time
 
 from homeassistant.components import mqtt
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -66,23 +66,29 @@ def validate_target(runtime, slot: int, pin: str | None, kind: str) -> str | Non
     return None
 
 
+def verification_wait(operation):
+    """Whole seconds left before the outcome may be confirmed manually."""
+    return max(0, ceil(operation["started_at"] + MANUAL_RECONCILE_DELAY_SECONDS - time()))
+
+
 def acknowledge(runtime, safe: dict, retained: bool = False) -> tuple[str, int] | None:
-    """Consume fresh converter response only if action and user slot match pending op."""
-    pending = runtime.get("pending")
-    if not pending or retained or monotonic() - pending["started"] > TIMEOUT_SECONDS:
+    """Match a live lock event, including a late reply during the reconciliation delay."""
+    operation = runtime.get("pending") or runtime.get("blocked_operation")
+    if not operation or retained or operation.get("manual_only") or not verification_wait(operation):
         return None
-    action = safe.get("action")
-    expected = "pin_code_added" if pending["kind"] == "add" else "pin_code_deleted"
-    if action != expected or safe.get("action_user") != pending["slot"]:
+    kind, slot = operation["kind"], operation["slot"]
+    expected = ("pin_code_added", "pin_code_changed") if kind == "add" else ("pin_code_deleted",)
+    if safe.get("action") not in expected or safe.get("action_user") != slot:
         return None
     runtime["pending"] = None
-    runtime["last_ack_profile"] = (pending["profile_id"], pending["slot"], pending["kind"]) if pending.get("profile_id") else None
-    runtime["pin_status"] = {"state": "acknowledged", "kind": pending["kind"], "slot": pending["slot"]}
-    if pending["kind"] == "add":
-        runtime["test_slots"].add(pending["slot"])
+    runtime["blocked_operation"] = None
+    runtime["last_ack_profile"] = (operation["profile_id"], slot, kind) if operation.get("profile_id") else None
+    runtime["pin_status"] = {"state": "acknowledged", "kind": kind, "slot": slot}
+    if kind == "add":
+        runtime["test_slots"].add(slot)
     else:
-        runtime["test_slots"].discard(pending["slot"])
-    return pending["kind"], pending["slot"]
+        runtime["test_slots"].discard(slot)
+    return kind, slot
 
 
 async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, profile_id: str | None = None, scheduled: bool = False, legacy_confirmed: bool = False) -> str | None:
@@ -124,12 +130,10 @@ async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, prof
         return error
     if profile_id is not None:
         options = with_access(options, profile, pin=True)
-    pending = {"id": uuid4().hex, "started": monotonic(), "kind": kind, "slot": slot, "profile_id": profile_id}
+    pending = {"kind": kind, "slot": slot, "profile_id": profile_id, "started_at": time()}
     runtime["pending"] = pending
     # Durable non-secret write-ahead marker: a restart must never silently clear an unconfirmed write.
-    hass.config_entries.async_update_entry(entry, options={**drop_empty_note(options, slot), "pin_inflight": {
-        "kind": kind, "slot": slot, "profile_id": profile_id, "started_at": time(),
-    }})
+    hass.config_entries.async_update_entry(entry, options={**drop_empty_note(options, slot), "pin_inflight": dict(pending)})
     runtime["pin_status"] = {"state": "awaiting_ack", "kind": kind, "slot": slot}
     async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
     data = {"user": slot, "user_type": "unrestricted", "user_enabled": True,
@@ -172,7 +176,7 @@ def resolve_uncertain(hass, entry, *, success: bool) -> str | None:
     blocked = runtime.get("blocked_operation")
     if not blocked or runtime.get("pending") is not None:
         return "nothing_to_resolve"
-    if time() - blocked.get("started_at", time()) < MANUAL_RECONCILE_DELAY_SECONDS:
+    if verification_wait(blocked):
         return "cooldown_active"
     slot = blocked["slot"]
     kind = blocked["kind"]
