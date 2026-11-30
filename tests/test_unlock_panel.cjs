@@ -91,6 +91,24 @@ test('history filter preserves historical identities, escapes names and renders 
   assert.match(html, /<td>Okänd användare<\/td>/);
 });
 
+test('expiry diagnostics show the recorded PIN owner and explain lock acknowledgement and closure', () => {
+  const {panel} = setup();
+  panel.data.profiles = [{id:'b', name:'Nuvarande ägare', slot:41}];
+  const at = '2026-11-06T15:01:14Z';
+  panel.data.expiry_diagnostics = [
+    {at, slot:41, event:'acknowledged'},
+    {at, slot:41, event:'cleared', profile_name:'<Anna>'}
+  ];
+  panel.bindEvents = () => {};
+  panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
+  Panel.prototype.render.call(panel);
+  const table = panel.shadowRoot.innerHTML.split('Automatisk återkallelse av PIN')[1].split('</table>')[0];
+  assert.match(table, /<th>Användare<\/th>/);
+  assert.match(table, /<td>&lt;Anna&gt;<\/td>\s*<td>Ärendet avslutat<\/td>/);
+  assert.match(table, /16:01:14<\/td>\s*<td>Namn saknas<\/td>\s*<td>Låset kvitterade PIN-raderingen<\/td>/);
+  assert.doesNotMatch(table, /Nuvarande ägare|<Anna>/);
+});
+
 test('history stays collapsed or expanded when the panel refreshes', () => {
   const {panel} = setup();
   const root = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};

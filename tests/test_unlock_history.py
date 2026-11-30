@@ -212,6 +212,38 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("notify_target", self.hass.bus.async_fire.call_args.args[1])
         self.assertEqual([r["profile_name"] for r in self.runtime["unlock_history"]], ["Nytt namn", "Anna"])
 
+    async def test_expiry_trace_keeps_scheduled_owner_after_slot_reuse(self):
+        api = self.app.websocket_api
+        message = {"id": 1, "entry_id": self.entry.entry_id, "profile_id": "a", "confirm": True}
+        legacy_row = {"event": "cleared", "slot": 11, "at": "2026-01-01T12:00:00+00:00"}
+        self.entry.options.update(expiry_diagnostics=[legacy_row], schedules={"a": {"end": "2026-06-01T12:00"}})
+        connection = Mock()
+        with patch.object(api, "arm_check", return_value=(None, None, 11)):
+            api.ws_expiry_arm(self.hass, connection, message)
+        self.entry.options["profiles"][0]["name"] = "Nytt namn"
+        tick = self.app.async_track_time_interval.call_args.args[1]
+        with patch.object(self.app, "job_due", return_value=True):
+            tick(None)
+            await asyncio.sleep(0)
+        self.send(action="pin_code_deleted", action_user=11)
+        self.entry.options["profiles"] = [{"id": "new", "name": "Ny ägare", "slot": 11}]
+        api.ws_expiry_cancel(self.hass, connection, message)
+        connection.send_error.assert_not_called()
+        old, *trace = self.entry.options["expiry_diagnostics"]
+        self.assertEqual(old, legacy_row)
+        self.assertEqual([r["event"] for r in trace],
+                         ["armed", "due", "dispatch_started", "publish_accepted", "acknowledged", "cleared"])
+        self.assertTrue(all(r["profile_name"] == "Anna" and r["slot"] == 11 for r in trace))
+        self.assertIsNone(self.entry.options["expiry_job"])
+
+    def test_closing_legacy_expiry_uses_profile_id_only(self):
+        for owner, expected in [("a", "Anna"), ("removed", None)]:
+            self.entry.options["expiry_job"] = {"state": "armed", "slot": 11, "profile_id": owner}
+            self.app.websocket_api.ws_expiry_cancel(self.hass, Mock(), {"id": 1, "entry_id": self.entry.entry_id})
+            row = self.entry.options["expiry_diagnostics"][-1]
+            self.assertEqual(row["event"], "cancelled")
+            self.assertEqual(row.get("profile_name"), expected)
+
     def test_unknown_slots_and_matching_methods(self):
         for method, slot, expected in (("keypad", 12, None), ("zigbee", 11, None), ("rfid", 11, None),
                                        ("fingerprintsensor", 11, "Bo"), ("keypad", 11, "Anna")):

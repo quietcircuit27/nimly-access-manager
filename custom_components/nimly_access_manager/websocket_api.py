@@ -18,7 +18,7 @@ from .profiles import managed_status
 from .pin_inventory import pin_inventory_state, put_empty_note
 from .schedules import validate_schedule, preview
 from .expiry import arm_check, is_locked
-from .diagnostics import record
+from .diagnostics import expiry_profile_name, record
 from . import enrollment
 from .rfid_ops import credentials, link as link_rfid, revoke as revoke_rfid, resolve as resolve_rfid
 
@@ -496,9 +496,11 @@ def ws_expiry_arm(hass, connection, msg):
     if error:
         connection.send_error(msg["id"], error, "Cannot arm: " + error)
         return
-    job = {"profile_id": msg["profile_id"], "slot": slot, "end": entry.options["schedules"][msg["profile_id"]]["end"], "state": "armed"}
+    profile_id = msg["profile_id"]
+    job = {"profile_id": profile_id, "profile_name": expiry_profile_name(entry.options, profile_id),
+           "slot": slot, "end": entry.options["schedules"][profile_id]["end"], "state": "armed"}
     hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
-    record(hass, entry, "armed", slot=slot)
+    record(hass, entry, "armed", job=job)
     connection.send_result(msg["id"], {"armed": True, "end": job["end"]})
 
 
@@ -519,7 +521,7 @@ def ws_expiry_cancel(hass, connection, msg):
         connection.send_error(msg["id"], "still_active", "Revoke and verify the PIN before clearing this warning")
         return
     hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": None})
-    record(hass, entry, "cancelled" if job.get("state") == "armed" else "cleared", slot=job.get("slot"))
+    record(hass, entry, "cancelled" if job.get("state") == "armed" else "cleared", job=job)
     connection.send_result(msg["id"], {"cleared": True})
 
 
@@ -559,7 +561,7 @@ def ws_expiry_reconcile(hass, connection, msg):
         runtime["test_slots"].discard(job["slot"])
     job["state"] = "confirmed" if msg["success"] else "failed_open"
     hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
-    record(hass, entry, "manual_checked_revoked" if msg["success"] else "manual_checked_active", slot=job.get("slot"))
+    record(hass, entry, "manual_checked_revoked" if msg["success"] else "manual_checked_active", job=job)
     runtime["expiry_hold"] = False
     connection.send_result(msg["id"], {"resolved": True, "state": job["state"]})
 

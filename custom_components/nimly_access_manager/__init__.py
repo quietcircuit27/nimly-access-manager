@@ -83,7 +83,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # A crash may have happened before/after MQTT publish: never resend blindly.
         job["state"] = "uncertain"
         hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
-        record(hass, entry, "restart_uncertain", slot=job.get("slot"))
+        record(hass, entry, "restart_uncertain", job=job)
     if job.get("state") == "uncertain":
         persistent_notification.async_create(
             hass,
@@ -127,16 +127,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if acknowledged is not None and acknowledged[2] == "delete":
                 new_options = finish_profile_removal(new_options, acknowledged[0], acknowledged[1])
             job = dict(new_options.get("expiry_job") or {})
-            if (job.get("state") == "submitted" and receipt == ("delete", job.get("slot"))
-                    and acknowledged and acknowledged[0] == job.get("profile_id")):
+            expiry_ack = (job.get("state") == "submitted" and receipt == ("delete", job.get("slot"))
+                          and acknowledged and acknowledged[0] == job.get("profile_id"))
+            if expiry_ack:
                 job["state"] = "confirmed"
                 job["confirmed_at"] = time()
                 new_options["expiry_job"] = job
                 persistent_notification.async_dismiss(hass, alert_id)
                 hass.bus.async_fire("nimly_access_expiry_confirmed", {"lock_id": event_lock_id, "slot": job["slot"]})
             hass.config_entries.async_update_entry(entry, options=new_options)
-            if job.get("state") == "confirmed" and receipt == ("delete", job.get("slot")):
-                record(hass, entry, "acknowledged", slot=job.get("slot"))
+            if expiry_ack:
+                record(hass, entry, "acknowledged", job=job)
         async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
 
         # A retained MQTT action would be historical, not a new live event.
@@ -171,7 +172,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     def check_expiry(_now) -> None:
         job = entry.options.get("expiry_job") or {}
         if job.get("state") == "submitted" and state["pin_status"]["state"] in ("uncertain_timeout", "publish_uncertain"):
-            record(hass, entry, "timeout" if state["pin_status"]["state"] == "uncertain_timeout" else "publish_uncertain", slot=job.get("slot"))
+            record(hass, entry, "timeout" if state["pin_status"]["state"] == "uncertain_timeout" else "publish_uncertain", job=job)
             hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": {**job, "state": "uncertain"}})
             state["expiry_hold"] = True
             persistent_notification.async_create(hass, f"Tidsstyrd PIN-radering på {lock_name(entry)} fick inget säkert svar. Koden kan fortfarande fungera. Verifiera fysiskt i Nimly Access.", "Nimly: återkallelse ej bekräftad", alert_id)
@@ -182,7 +183,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return
         if entry.options.get("rfid_operation"):
             # A scheduled PIN expiry must never be silently lost behind an RFID command.
-            record(hass, entry, "submit_blocked", slot=job.get("slot"), reason="rfid_operation_active")
+            record(hass, entry, "submit_blocked", job=job, reason="rfid_operation_active")
             hass.config_entries.async_update_entry(entry, options={**entry.options,
                 "expiry_job": {**job, "state": "uncertain"}})
             state["expiry_hold"] = True
@@ -192,13 +193,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return
         # Persist a durable guard *before* scheduling the network operation.
         # Crash before publish => uncertain rather than accidentally retrying.
-        record(hass, entry, "due", slot=job.get("slot"))
+        record(hass, entry, "due", job=job)
         job = {**job, "state": "submitted", "issued_at": time()}
         hass.config_entries.async_update_entry(entry, options={**entry.options, "expiry_job": job})
 
         async def dispatch() -> None:
             """A failed scheduled task must never silently leave a PIN trusted as expired."""
-            record(hass, entry, "dispatch_started", slot=job["slot"])
+            record(hass, entry, "dispatch_started", job=job)
             try:
                 error = await submit(hass, entry, job["slot"], "delete", profile_id=job["profile_id"], scheduled=True)
             except Exception:
@@ -206,10 +207,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.error("Nimly scheduled PIN deletion encountered an unexpected error (details suppressed)")
                 error = "unexpected_error"
             if error is None:
-                record(hass, entry, "publish_accepted", slot=job["slot"])
+                record(hass, entry, "publish_accepted", job=job)
                 return
             record(hass, entry, "dispatch_exception" if error == "unexpected_error" else "submit_blocked",
-                   slot=job["slot"], reason=error)
+                   job=job, reason=error)
             current = dict(entry.options.get("expiry_job") or {})
             if current.get("state") == "submitted":
                 current["state"] = "uncertain"

@@ -53,6 +53,22 @@ const persistentTarget = 'persistent_notification.create';
 const mobileTarget = /^notify\.mobile_app_[a-z0-9_]+$/;
 const unlockMethods = {keypad:'PIN', rfid:'RFID-bricka', fingerprintsensor:'Fingeravtryck',
   zigbee:'Zigbee', self:'Låset', unattributed:'Ej identifierad', unknown:'Okänd'};
+const expiryEventLabels = {
+  armed: 'Återkallelse schemalagd',
+  due: 'Sluttiden nådd',
+  dispatch_started: 'Radering påbörjad',
+  publish_accepted: 'Raderingskommando skickat via MQTT',
+  acknowledged: 'Låset kvitterade PIN-raderingen',
+  publish_uncertain: 'Osäkert om kommandot skickades',
+  submit_blocked: 'Raderingen kunde inte slutföras',
+  dispatch_exception: 'Fel när kommandot skulle skickas',
+  timeout: 'Kvittens från låset uteblev',
+  restart_uncertain: 'Okänt resultat efter omstart',
+  manual_checked_active: 'Manuell kontroll – koden fungerar fortfarande',
+  manual_checked_revoked: 'Manuell kontroll – koden har slutat fungera',
+  cancelled: 'Schemalagd återkallelse avbruten',
+  cleared: 'Ärendet avslutat'
+};
 const alertRuleId = entryId => `nimly_access_unlock_${entryId}`;
 const targetLabel = target => target === persistentTarget ? 'Notis i Home Assistant' : target.slice('notify.mobile_app_'.length).replaceAll('_', ' ');
 
@@ -740,7 +756,13 @@ class NimlyAccessPanel extends HTMLElement {
       </section>`;
     }).join('');
     const diagnosticsRows = (d?.expiry_diagnostics || []).length
-      ? `<div class="diag-table-wrap"><table><thead><tr><th>Tid</th><th>Händelse</th><th>Plats</th><th>Orsak</th></tr></thead><tbody>${[...(d.expiry_diagnostics)].reverse().map(e=>`<tr><td>${escapeHtml(new Date(e.at).toLocaleString('sv-SE'))}</td><td>${escapeHtml(e.event)}</td><td>${escapeHtml(e.slot??'–')}</td><td>${escapeHtml(e.reason||'–')}</td></tr>`).join('')}</tbody></table></div>`
+      ? `<div class="diag-table-wrap"><table><thead><tr><th>Tid</th><th>Användare</th><th>Händelse</th><th>PIN-plats</th><th>Orsak</th></tr></thead>
+         <tbody>${[...d.expiry_diagnostics].reverse().map(row => `<tr>
+           <td>${escapeHtml(new Date(row.at).toLocaleString('sv-SE', {timeZone:this._hass?.config?.time_zone}))}</td>
+           <td>${escapeHtml(row.profile_name || 'Namn saknas')}</td>
+           <td>${escapeHtml(expiryEventLabels[row.event] ?? row.event)}</td>
+           <td>${escapeHtml(row.slot ?? '–')}</td><td>${escapeHtml(row.reason || '–')}</td>
+         </tr>`).join('')}</tbody></table></div>`
       : '<p class="muted">Ingen diagnostik sparad ännu.</p>';
     const lockState = d?.lock_state || 'Okänt';
     this.shadowRoot.innerHTML = `<style>
@@ -766,7 +788,7 @@ class NimlyAccessPanel extends HTMLElement {
       ${deleting?`<section class="system-alert"><strong>Användarborttagning väntar</strong><p class="warning">Radering av kodplats ${escapeHtml(deleting.slot)} har begärts. Användaren behålls tills låset har bekräftat eller operationen har verifierats fysiskt.</p><div class="actions"><button data-act="cancel-delete" ${blocked?'disabled':''}>Avbryt borttagningsbegäran</button></div></section>`:''}
       ${this.dialog ? this.renderDialog() : !d || d.discovery_only ? '' : d.model && d.model !== 'NimlyCodePRO' ? `<p>Status och rapporterade upplåsningar visas för ${escapeHtml(d.model)}. Accesshanteringen kräver Code Pro.</p>` : `<section class="people-shell"><div class="people-shell-head"><div><h2>Användare</h2><p class="muted">Tryck på en person för att visa access och inställningar.</p></div><button class="primary" data-act="create">+ Lägg till</button></div>${groups}</section>`}
       ${d && !d.discovery_only && !this.dialog ? this.renderHistory() : ''}
-      ${d && !d.discovery_only ? `<details class="diagnostics" data-diagnostics ${this.diagnosticsOpen ? 'open' : ''}><summary>Diagnostik och systeminformation</summary><div class="diagnostic-body"><div class="diag-grid"><div><span>Lås</span><strong>${escapeHtml(d?.lock_name || '–')}</strong></div><div><span>Modell</span><strong>${escapeHtml(d?.model || 'Okänd')}</strong></div><div><span>Batteri</span><strong>${d?.battery==null?'–':escapeHtml(d.battery)+' %'}</strong></div><div><span>LQI</span><strong>${d?.linkquality==null?'–':escapeHtml(d.linkquality)}</strong></div><div><span>Låsstatus</span><strong>${escapeHtml(lockState)}</strong></div><div><span>PIN-operation</span><strong>${escapeHtml(pin.state || 'Okänd')}</strong></div><div><span>Användare</span><strong>${profiles.length}</strong></div><div><span>Senaste RFID</span><strong>${d?.last_rfid_event ? `Plats ${escapeHtml(d.last_rfid_event.slot ?? 'okänd')}` : 'Ingen observerad'}</strong></div></div><div class="people-shell-head"><div><strong>Automatisk återkallelse</strong><p class="fine">Högst 40 händelser utan PIN-koder. MQTT-publicering är inte en bekräftad radering.</p></div><button data-act="refresh-diagnostics">Uppdatera</button></div>${diagnosticsRows}<p class="pilot-note">Scheman är policy/förhandsvisning. Endast en uttryckligen aktiverad datumperiod för gäst/hantverkare kan automatiskt radera en redan installerad PIN vid slutdatumet. Ingen automatisk aktivering. PIN-siffror visas eller sparas inte i panelen. RFID återkallas separat och kräver fysisk verifiering.</p></div></details>` : ''}
+      ${d && !d.discovery_only ? `<details class="diagnostics" data-diagnostics ${this.diagnosticsOpen ? 'open' : ''}><summary>Diagnostik och systeminformation</summary><div class="diagnostic-body"><div class="diag-grid"><div><span>Lås</span><strong>${escapeHtml(d?.lock_name || '–')}</strong></div><div><span>Modell</span><strong>${escapeHtml(d?.model || 'Okänd')}</strong></div><div><span>Batteri</span><strong>${d?.battery==null?'–':escapeHtml(d.battery)+' %'}</strong></div><div><span>LQI</span><strong>${d?.linkquality==null?'–':escapeHtml(d.linkquality)}</strong></div><div><span>Låsstatus</span><strong>${escapeHtml(lockState)}</strong></div><div><span>PIN-operation</span><strong>${escapeHtml(pin.state || 'Okänd')}</strong></div><div><span>Användare</span><strong>${profiles.length}</strong></div><div><span>Senaste RFID</span><strong>${d?.last_rfid_event ? `Plats ${escapeHtml(d.last_rfid_event.slot ?? 'okänd')}` : 'Ingen observerad'}</strong></div></div><div class="people-shell-head"><div><strong>Automatisk återkallelse av PIN</strong><p class="fine">De senaste 40 stegen visar vems PIN som skulle återkallas, när kommandot skickades och om låset kvitterade raderingen.</p></div><button data-act="refresh-diagnostics">Uppdatera</button></div>${diagnosticsRows}<p class="pilot-note">Scheman är policy/förhandsvisning. Endast en uttryckligen aktiverad datumperiod för gäst/hantverkare kan automatiskt radera en redan installerad PIN vid slutdatumet. Ingen automatisk aktivering. PIN-siffror visas eller sparas inte i panelen. RFID återkallas separat och kräver fysisk verifiering.</p></div></details>` : ''}
     </div>`;
     this.bindEvents();
     const mode = this.shadowRoot.querySelector('#sched-mode');

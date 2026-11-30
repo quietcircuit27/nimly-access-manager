@@ -17,17 +17,25 @@ _ALLOWED_REASONS = {
     "publish_uncertain", "unexpected_error", "uncertain_timeout", "other",
 }
 
-def record(hass, entry, event: str, *, slot=None, reason=None):
+def expiry_profile_name(options, profile_id):
+    return next((p["name"] for p in options.get("profiles", []) if p["id"] == profile_id), None)
+
+
+def record(hass, entry, event: str, *, job: dict, reason=None):
     """Save a sanitized transition using the HA config entry's existing options."""
     if event not in _ALLOWED:
         raise ValueError("Unknown diagnostic event")
-    if slot is not None and (type(slot) is not int or not 1 <= slot <= 50):
-        slot = None
     if reason is not None and reason not in _ALLOWED_REASONS:
         reason = "other"
     item = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": event}
-    if slot is not None:
+    slot = job.get("slot")
+    if type(slot) is int and 1 <= slot <= 50:
         item["slot"] = slot
+    name = job.get("profile_name")
+    if "profile_name" not in job:  # Job armed before names were saved.
+        name = expiry_profile_name(entry.options, job.get("profile_id"))
+    if name:
+        item["profile_name"] = name
     if reason is not None:
         item["reason"] = reason
     opts = dict(entry.options)
