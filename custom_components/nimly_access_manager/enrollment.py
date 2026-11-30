@@ -22,22 +22,44 @@ class NoFreeSlot(ValueError):
     pass
 
 
-def reserve(options, method, profile, label, *, min_slot=1):
+def tag_id_for(grant):
+    return grant.get("tag_id", grant["id"])
+
+
+def reserve(options, method, profile, label, *, min_slot=1, tag_id=None):
     """The caller commits before yielding to other websocket handlers."""
     rows = held(options, method)
-    pending = next((r for r in rows if r["profile_id"] == profile["id"] and r["state"] in PENDING), None)
-    if pending:
-        return options, pending
+    is_tag = method == "rfid"
+    slot = profile["user_id"] if is_tag else profile["slot"]
+    for row in rows:
+        if row["profile_id"] != profile["id"]:
+            continue
+        if tag_id is not None:
+            matches_request = tag_id_for(row) == tag_id
+        else:
+            matches_request = row["state"] in PENDING or row["state"] == "slot_occupied"
+        if matches_request:
+            if is_tag and row["slot"] != slot:
+                raise ValueError(f"Brickan har en äldre registrering på plats {row['slot']:03}. Hantera den på dörren innan du använder plats {slot:03}.")
+            return options, row
     used = {r["slot"] for r in rows}
-    used.update(options.get("other_credential_slots", {}).get(method, []))
+    observed = options.get("other_credential_slots", {}).get(method, [])
     limit = LIMIT[method]
-    slot = profile["slot"]
-    if not min_slot <= slot <= limit or slot in used:
-        slot = next((i for i in range(min_slot, limit + 1) if i not in used), None)
-    if slot is None:
-        raise NoFreeSlot("Alla användarplatser för metoden är upptagna.")
+    if is_tag:
+        if not min_slot <= slot <= limit:
+            raise ValueError(f"RFID-plats {slot:03} ligger utanför låsets användarplatser.")
+        if slot in used:
+            raise ValueError(f"RFID-plats {slot:03} är redan tilldelad en annan bricka på dörren. Hantera den registreringen först.")
+    else:
+        used.update(observed)
+        if not min_slot <= slot <= limit or slot in used:
+            slot = next((i for i in range(min_slot, limit + 1) if i not in used), None)
+        if slot is None:
+            raise NoFreeSlot("Alla användarplatser för metoden är upptagna.")
     row = {"id": uuid4().hex, "profile_id": profile["id"], "slot": slot, "label": label,
-           "state": "reserved", "added_at": time()}
+           "state": "slot_occupied" if is_tag and slot in observed else "reserved", "added_at": time()}
+    if tag_id is not None:
+        row["tag_id"] = tag_id
     key = REGISTER[method]
     return {**options, key: [*options.get(key, []), row]}, row
 
@@ -48,8 +70,12 @@ def change(options, method, credential_id, operation, now=None, *, code_model=Fa
     row = next((r for r in held(options, method) if r["id"] == credential_id), None)
     if not row:
         raise ValueError("Accessen finns inte längre.")
-    if operation == "release" and (row["state"] in PENDING or method == "fingerprintsensor" or code_model):
+    if operation == "release" or (operation == "cancel" and row["state"] == "slot_occupied"):
         updated = {**row, "state": "revoked"}
+    elif operation == "resume" and method == "rfid" and row["state"] == "slot_occupied":
+        if any(r["slot"] == row["slot"] and r["id"] != row["id"] for r in held(options, method)):
+            raise ValueError("Platsen tillhör en annan registrering på dörren.")
+        updated = {**row, "state": "reserved"}
     elif operation == "ready" and row["state"] in PENDING:
         started = time() if now is None else now
         updated = {**row, "state": "awaiting_unlock", "verify_from": started,
@@ -58,16 +84,18 @@ def change(options, method, credential_id, operation, now=None, *, code_model=Fa
         # Keep a known pre-existing credential out of the allocation pool.
         unavailable = dict(options.get("other_credential_slots", {}))
         unavailable[method] = sorted({*unavailable.get(method, []), row["slot"]})
-        profile = {"id": row["profile_id"], "slot": row["slot"]}
-        remaining = [r for r in rows if r["id"] != credential_id]
-        options = {**options, key: remaining, "other_credential_slots": unavailable}
-        try:
-            return reserve(options, method, profile, row["label"], min_slot=3 if code_model else 1)
-        except NoFreeSlot:
-            return options, None
+        options = {**options, "other_credential_slots": unavailable}
+        if method == "fingerprintsensor":
+            profile = {"id": row["profile_id"], "slot": row["slot"]}
+            options = {**options, key: [r for r in rows if r["id"] != credential_id]}
+            try:
+                return reserve(options, method, profile, row["label"], min_slot=3 if code_model else 1)
+            except NoFreeSlot:
+                return options, None
+        updated = {**row, "state": "slot_occupied"}
     else:
         raise ValueError("Åtgärden kan inte utföras i accessens nuvarande läge.")
-    if operation == "release" and row["slot"] in options.get("other_credential_slots", {}).get(method, []):
+    if operation in ("release", "resume") and row["slot"] in options.get("other_credential_slots", {}).get(method, []):
         unavailable = dict(options["other_credential_slots"])
         unavailable[method] = [n for n in unavailable[method] if n != row["slot"]]
         options = {**options, "other_credential_slots": unavailable}

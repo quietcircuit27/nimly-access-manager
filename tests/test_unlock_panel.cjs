@@ -192,22 +192,22 @@ test('profile sections keep independent open states across refreshes, profiles a
       }
     }
   };
-  const titles = ['Befintlig bricka', 'Tekniska detaljer', 'Avancerat – äldre PIN'];
+  const titles = ['Tekniska detaljer', 'Avancerat – äldre PIN'];
   const openStates = (door = 'house') => titles.map(title => sections.get(door + ':' + title).open);
   await panel.refresh();
   panel.toggleProfile('a');
-  assert.deepEqual(openStates(), [false, false, false]);
+  assert.deepEqual(openStates(), [false, false]);
   for (const title of titles) sections.get('house:' + title).open = true;
   await panel.refresh();
-  assert.deepEqual(openStates(), [true, true, true]);
-  sections.get('house:Befintlig bricka').open = false;
+  assert.deepEqual(openStates(), [true, true]);
+  sections.get('house:Tekniska detaljer').open = false;
   await panel.refresh();
-  assert.deepEqual(openStates(), [false, true, true]);
+  assert.deepEqual(openStates(), [false, true]);
   panel.toggleProfile('b');
-  assert.deepEqual(openStates(), [false, false, false]);
+  assert.deepEqual(openStates(), [false, false]);
   panel.toggleProfile('a');
-  assert.deepEqual(openStates(), [false, true, true]);
-  assert.deepEqual(openStates('garage'), [false, false, false]);
+  assert.deepEqual(openStates(), [false, true]);
+  assert.deepEqual(openStates('garage'), [false, false]);
 });
 
 test('adding a discovered lock refreshes the shared overview and ignores older pending status', async () => {
@@ -276,4 +276,64 @@ test('a person can exist alone and program the same ID on a newly added door', a
   assert.equal(command.profile_id, 'a');
   assert.equal(command.entry_id, undefined);
   assert.equal(command.entry_ids, undefined);
+});
+
+test('create a tag for the person, then guide each door under the same tag', async () => {
+  const {panel} = setup();
+  const owner = {id:'b', name:'Bobi', category:'family', user_id:31, tags:[]};
+  const front = {...panel.data, model:'NimlyCodePRO', supported:true, lock_name:'Huvudentré'};
+  const back = {...front, entry_id:'back', lock_name:'Groventré', model:'NimlyCode', profiles:[]};
+  const tag = {id:'green', label:'Grön <ring>'};
+  const row = {id:'grant', tag_id:tag.id, label:tag.label, slot:31, profile_id:'b', state:'reserved'};
+  panel.data = front;
+  panel.overview = {people:[owner], doors:[]};
+  panel.expandedProfileId = owner.id;
+  panel.bindEvents = () => {};
+  panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
+  const render = () => { Panel.prototype.render.call(panel); return panel.shadowRoot.innerHTML; };
+  assert.match(render(), /data-new-tag="b"/);
+  assert.doesNotMatch(render(), /Koppla befintlig bricka|data-rfid-link/);
+  const calls = [];
+  panel._hass.callWS = async msg => {
+    calls.push({...msg});
+    if (msg.type.endsWith('/tag_create')) { owner.tags.push(tag); return tag; }
+    back.profiles = [{...owner, slot:31, rfid_tags:[row]}];
+    return row;
+  };
+  panel.dialog = {type:'newTag', profile:owner, id:tag.id, label:tag.label};
+  assert.match(panel.renderDialog(), /RFID-plats 031 på varje dörr/);
+  await panel.saveTag();
+  assert.deepEqual(calls[0], {type:'nimly_access_manager/tag_create', profile_id:'b', tag_id:'green', label:tag.label});
+  assert.equal(panel.dialog, null);
+  assert.match(render(), /Ingen dörr tilldelad/);
+  panel.overview.doors = [front, back];
+  assert.match(render(), /data-tag-door="green"/);
+  panel.dialog = {type:'chooseDoor', profile:owner, method:'rfid', tag};
+  await panel.selectCredentialDoor('back');
+  assert.deepEqual(calls[1], {type:'nimly_access_manager/enroll', entry_id:'back', profile_id:'b', method:'rfid', tag_id:'green'});
+  assert.match(panel.renderDialog(), /Grön &lt;ring&gt; · plats 031/);
+  panel.dialog = null;
+  assert.match(render(), /Groventré<\/td><td>031<\/td>\s*<td>Reserverad/);
+  assert.doesNotMatch(render(), /data-remove-tag/);
+  assert.deepEqual(panel.credentialDoors('rfid', 'b', 'green').map(d => d.entry_id), ['house']);
+  front.profiles = [{...owner, slot:31, rfid_tags:[{...row, id:'other', slot:100, state:'verified'}]}];
+  const html = render();
+  assert.equal((html.match(/<strong>Grön &lt;ring&gt;<\/strong>/g) || []).length, 1);
+  assert.match(html, /Fast RFID-plats 031/);
+  assert.match(html, /Verifierad · Äldre plats/);
+  assert.match(html, /Huvudentré<\/td><td>100<\/td>\s*<td>Verifierad/);
+  assert.doesNotMatch(html, /data-tag-door=|<ring>/);
+  panel.data = front;
+  const legacy = front.profiles[0].rfid_tags[0];
+  legacy.state = 'reserved';
+  panel.dialog = {type:'doorGuide', profileId:'b', method:'rfid', row:legacy};
+  assert.match(panel.renderDialog(), /Äldre registrering på plats 100/);
+  assert.doesNotMatch(panel.renderDialog(), /data-enrollment-change="ready"/);
+  panel.data = back;
+  row.state = 'slot_occupied';
+  panel.dialog.row = row;
+  const conflict = panel.renderDialog();
+  assert.match(conflict, /RFID-plats 031 är upptagen på Groventré/);
+  assert.match(conflict, /data-enrollment-change="resume"/);
+  assert.doesNotMatch(conflict, /data-enrollment-change="ready"|data-rfid-revoke/);
 });

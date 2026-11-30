@@ -13,8 +13,8 @@ from .devices import supports_pin, configured_lock, base_topic, discovery_status
 from .events import HISTORY_LIMIT, history_for_display
 from .pin_ops import get_runtime, submit, resolve_uncertain, verification_wait
 from .slot_allocator import SLOT_RANGES
-from .people import (PersonError, credential_target, door_profiles, options_for_display,
-                     people, remove_person, save_person, with_access)
+from .people import (DIRECTORY, PersonError, credential_target, door_profiles, import_door_tags,
+                     options_for_display, people, remove_person, remove_tag, save_person, save_tag, with_access)
 from .profiles import managed_status
 from .profile_cleanup import remove_door_access
 from .pin_inventory import pin_inventory_state, put_empty_note
@@ -569,39 +569,96 @@ def ws_expiry_reconcile(hass, connection, msg):
     connection.send_result(msg["id"], {"resolved": True, "state": job["state"]})
 
 
-@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/tag_create",
+    vol.Required("profile_id"): str,
+    vol.Required("tag_id"): vol.All(str, vol.Match(r"^[0-9a-f]{32}$")),
+    vol.Required("label"): vol.All(str, str.strip, vol.Length(min=1, max=60)),
+})
+@websocket_api.async_response
+async def ws_tag_create(hass, connection, msg):
+    try:
+        tag = await save_tag(hass, msg["profile_id"], msg["tag_id"], msg["label"])
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
+        return
+    connection.send_result(msg["id"], tag)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/tag_remove",
+    vol.Required("profile_id"): str,
+    vol.Required("tag_id"): str,
+})
+@websocket_api.async_response
+async def ws_tag_remove(hass, connection, msg):
+    try:
+        await remove_tag(hass, msg["profile_id"], msg["tag_id"])
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
+        return
+    connection.send_result(msg["id"])
+
+
 @websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Optional("entry_id"): str,
     vol.Required("type"): "nimly_access_manager/enroll",
     vol.Required("method"): vol.In(list(enrollment.REGISTER)),
     vol.Required("profile_id"): str,
-    vol.Required("label"): vol.All(str, str.strip, vol.Length(min=1, max=60)),
+    vol.Optional("label"): vol.All(str, str.strip, vol.Length(min=1, max=60)),
+    vol.Optional("tag_id"): str,
 })
-def ws_enroll(hass, connection, msg):
-    entry = _entry(hass, msg)
-    try:
-        profile = credential_target(hass, entry, msg["profile_id"], physical=True)
-    except PersonError as exc:
-        connection.send_error(msg["id"], exc.code, str(exc))
-        return
-    runtime = get_runtime(hass, entry) or {}
-    metadata = runtime.get("lock", {}).get("metadata", {})
-    model = metadata.get("model_id")
-    if (not metadata.get("supported") or model not in ("NimlyCodePRO", "NimlyCode")
-            or (msg["method"] == "fingerprintsensor" and model != "NimlyCodePRO")):
-        connection.send_error(msg["id"], "unsupported_lock", "Låset saknar stöd för den valda metoden.")
-        return
-    if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
-        connection.send_error(msg["id"], "operation_active", "Slutför pågående borttagning först.")
-        return
-    try:
-        options, row = enrollment.reserve(with_access(entry.options, profile), msg["method"], profile, msg["label"], min_slot=3 if model == "NimlyCode" else 1)
-    except ValueError as exc:
-        connection.send_error(msg["id"], "no_free_slot", str(exc))
-        return
-    hass.config_entries.async_update_entry(entry, options=options)
-    connection.send_result(msg["id"], row)
+@websocket_api.async_response
+async def ws_enroll(hass, connection, msg):
+    async with hass.data[DIRECTORY]["lock"]:
+        entry = _entry(hass, msg)
+        try:
+            profile = credential_target(hass, entry, msg["profile_id"], physical=True)
+        except PersonError as exc:
+            connection.send_error(msg["id"], exc.code, str(exc))
+            return
+        runtime = get_runtime(hass, entry) or {}
+        metadata = runtime.get("lock", {}).get("metadata", {})
+        model = metadata.get("model_id")
+        if (not metadata.get("supported") or model not in ("NimlyCodePRO", "NimlyCode")
+                or (msg["method"] == "fingerprintsensor" and model != "NimlyCodePRO")):
+            connection.send_error(msg["id"], "unsupported_lock", "Låset saknar stöd för den valda metoden.")
+            return
+        if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
+            connection.send_error(msg["id"], "operation_active", "Slutför pågående borttagning först.")
+            return
+        tag_id = msg.get("tag_id")
+        label = msg.get("label")
+        if tag_id is not None:
+            tag = next((t for t in profile.get("tags", []) if t["id"] == tag_id), None)
+            if msg["method"] != "rfid" or tag is None:
+                connection.send_error(msg["id"], "unknown_tag", "Välj en bricka som tillhör användaren.")
+                return
+            for other in hass.config_entries.async_entries(DOMAIN):
+                for existing in enrollment.held(other.options, "rfid"):
+                    if (existing["profile_id"] == profile["id"] and enrollment.tag_id_for(existing) == tag_id
+                            and existing["slot"] != profile["user_id"]):
+                        connection.send_error(msg["id"], "legacy_slot",
+                            f"Brickan har plats {existing['slot']:03} på {lock_name(other)}. "
+                            f"Hantera den äldre registreringen innan du använder RFID-plats {profile['user_id']:03}.")
+                        return
+            label = tag["label"]
+        if not label:
+            connection.send_error(msg["id"], "missing_label", "Ange ett namn.")
+            return
+        try:
+            options, row = enrollment.reserve(with_access(entry.options, profile), msg["method"], profile, label,
+                                              min_slot=3 if model == "NimlyCode" else 1, tag_id=tag_id)
+        except ValueError as exc:
+            connection.send_error(msg["id"], "no_free_slot", str(exc))
+            return
+        hass.config_entries.async_update_entry(entry, options=options)
+        if msg["method"] == "rfid" and tag_id is None:
+            await import_door_tags(hass, entry)
+        connection.send_result(msg["id"], row)
 
 
 @callback
@@ -611,7 +668,7 @@ def ws_enroll(hass, connection, msg):
     vol.Required("type"): "nimly_access_manager/enrollment_change",
     vol.Required("method"): vol.In(list(enrollment.REGISTER)),
     vol.Required("credential_id"): str,
-    vol.Required("operation"): vol.In(["ready", "release", "occupied"]),
+    vol.Required("operation"): vol.In(["ready", "release", "occupied", "resume", "cancel"]),
     vol.Optional("confirm_slot_empty"): vol.Equal(True),
 })
 def ws_enrollment_change(hass, connection, msg):
@@ -619,9 +676,14 @@ def ws_enrollment_change(hass, connection, msg):
     if not entry or entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "unavailable", "Accessregistret är upptaget.")
         return
-    if msg["operation"] == "release" and not msg.get("confirm_slot_empty"):
+    if msg["operation"] in ("release", "resume") and not msg.get("confirm_slot_empty"):
         connection.send_error(msg["id"], "confirmation_required", "Bekräfta att platsen är tom på låset.")
         return
+    if msg["method"] == "rfid" and msg["operation"] in ("ready", "occupied", "resume"):
+        row = next((r for r in enrollment.held(entry.options, "rfid") if r["id"] == msg["credential_id"]), None)
+        if row and row["slot"] != people(hass).get(row["profile_id"], {}).get("user_id"):
+            connection.send_error(msg["id"], "legacy_slot", "Hantera brickans äldre plats på låset innan du fortsätter.")
+            return
     try:
         options, row = enrollment.change(entry.options, msg["method"], msg["credential_id"], msg["operation"],
                                          code_model=entry.data.get("model_id") == "NimlyCode")
@@ -632,7 +694,6 @@ def ws_enrollment_change(hass, connection, msg):
     connection.send_result(msg["id"], row)
 
 
-@callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Optional("entry_id"): str,
@@ -642,25 +703,31 @@ def ws_enrollment_change(hass, connection, msg):
     vol.Optional("label", default="RFID-bricka"): vol.All(str, vol.Length(min=1, max=60)),
     vol.Required("confirm_registered"): vol.Equal(True),
 })
-def ws_rfid_link(hass, connection, msg):
-    entry = _entry(hass, msg)
-    try:
-        profile = credential_target(hass, entry, msg["profile_id"], physical=True)
-    except PersonError as exc:
-        connection.send_error(msg["id"], exc.code, str(exc))
-        return
-    if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
-        connection.send_error(msg["id"], "operation_active", "Finish current operation first")
-        return
-    if entry.data.get("model_id") == "NimlyCode" and msg["slot"] < 3:
-        connection.send_error(msg["id"], "invalid_slot", "Användarbrickor på Nimly Code börjar på plats 003.")
-        return
-    opts, error = link_rfid(with_access(entry.options, profile), msg["profile_id"], msg["slot"], msg["label"].strip())
-    if error:
-        connection.send_error(msg["id"], error, error)
-        return
-    hass.config_entries.async_update_entry(entry, options=opts)
-    connection.send_result(msg["id"], {"linked": True, "credential_id": opts["rfid_credentials"][-1]["id"]})
+@websocket_api.async_response
+async def ws_rfid_link(hass, connection, msg):
+    async with hass.data[DIRECTORY]["lock"]:
+        entry = _entry(hass, msg)
+        try:
+            profile = credential_target(hass, entry, msg["profile_id"], physical=True)
+        except PersonError as exc:
+            connection.send_error(msg["id"], exc.code, str(exc))
+            return
+        if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
+            connection.send_error(msg["id"], "operation_active", "Finish current operation first")
+            return
+        if msg["slot"] != profile["user_id"]:
+            connection.send_error(msg["id"], "wrong_slot", f"Användarens fasta RFID-plats är {profile['user_id']:03}.")
+            return
+        if entry.data.get("model_id") == "NimlyCode" and msg["slot"] < 3:
+            connection.send_error(msg["id"], "invalid_slot", "Användarbrickor på Nimly Code börjar på plats 003.")
+            return
+        opts, error = link_rfid(with_access(entry.options, profile), msg["profile_id"], msg["slot"], msg["label"].strip())
+        if error:
+            connection.send_error(msg["id"], error, error)
+            return
+        hass.config_entries.async_update_entry(entry, options=opts)
+        await import_door_tags(hass, entry)
+        connection.send_result(msg["id"], {"linked": True, "credential_id": opts["rfid_credentials"][-1]["id"]})
 
 
 @websocket_api.require_admin
@@ -747,5 +814,5 @@ def ws_external_access_set(hass, connection, msg):
 
 def register(hass: HomeAssistant):
     websocket_api.async_register_command(hass, ws_unlock_notifications)
-    for command in (ws_person_remove, ws_device_add, ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
+    for command in (ws_tag_create, ws_tag_remove, ws_person_remove, ws_device_add, ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
         websocket_api.async_register_command(hass, command)

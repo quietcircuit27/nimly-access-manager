@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b5**
+Current packaged version: **1.0.0b6**
 
 ## Adding locks
 
@@ -50,6 +50,29 @@ accepts a matching late event during the two-minute waiting period measured
 from the request. If the result remains unknown, test the code at the door
 and record the outcome in the panel. Both models support guided enrollment
 of a tag at the door. Fingerprint enrollment requires Code Pro.
+
+## RFID tags
+
+Open the person and choose **Lägg till bricka**. Name the physical tag once.
+The person's reserved user ID is the RFID slot on every door. For example,
+Bobi's ID 031 means RFID slot 031 on both Huvudentré and Groventré.
+Choose a door now or return to the person's **Brickor** list later. The guide
+shows how to register the tag at the keypad. If the slot is occupied, resolve
+the conflict on that door before continuing on the same slot. Each door can
+have one tag on the person's RFID slot.
+Select **Jag är klar – prova upplåsning** and unlock that door with the tag.
+A matching RFID unlock within two minutes confirms that door's registration.
+Use **Lägg till dörr** on the same tag for the next door.
+
+The tag stays with the person when you remove its last door. After removing
+the tag at the lock and checking that it is rejected, choose **Frigör tom
+plats**. A tag without door registrations can be removed from the person's
+list. On upgrade, each existing door registration keeps its slot and status.
+The panel marks registrations on a different physical slot as **Äldre plats**.
+Their guide explains how to clear the old slot at the door before registering
+the tag on the person's fixed slot.
+Older registrations with the same label are kept as separate tags because
+the old records do not identify a shared physical tag.
 
 ## Unlock history and notifications
 

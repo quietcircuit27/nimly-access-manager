@@ -3,6 +3,7 @@ import asyncio
 from uuid import uuid4
 
 from .const import DOMAIN
+from .enrollment import held, tag_id_for
 from .slot_allocator import SLOT_RANGES, occupied_slots
 
 DIRECTORY = f"{DOMAIN}.people"
@@ -20,6 +21,21 @@ def _occupied(hass):
         runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
         slots.update(occupied_slots(entry.options, runtime))
     return slots
+
+
+def _include_legacy_tags(rows, entries):
+    """Keep the original credential ID per legacy registration, even for equal labels."""
+    updated = dict(rows)
+    for entry in entries:
+        for grant in held(entry.options, "rfid"):
+            pid = grant["profile_id"]
+            if pid not in updated or "tag_id" in grant:
+                continue
+            tags = updated[pid].get("tags", [])
+            if all(t["id"] != grant["id"] for t in tags):
+                tag = {"id": grant["id"], "label": grant.get("label") or "RFID-bricka"}
+                updated[pid] = {**updated[pid], "tags": [*tags, tag]}
+    return updated
 
 
 async def setup_people(hass, store):
@@ -49,7 +65,9 @@ async def setup_people(hass, store):
                      "category": first.get("category", "family"), "person_entity_id": first.get("person_entity_id")}
         taken.add(slot)
         unavailable.add(slot)
-    if legacy:
+    migrated = _include_legacy_tags(rows, entries)
+    if legacy or migrated != rows:
+        rows = migrated
         await store.async_save(rows)
     for entry in entries:
         if "profiles" not in entry.options:
@@ -83,7 +101,7 @@ async def save_person(hass, fields, profile_id=None):
             if user_id is None:
                 raise PersonError("no_free_slots", "Alla användar-ID:n i kategorin är reserverade.")
         pid = profile_id or uuid4().hex
-        person = {**fields, "id": pid, "user_id": user_id}
+        person = {**(old or {}), **fields, "id": pid, "user_id": user_id}
         updated = {**rows, pid: person}
         state["reserving"].add(user_id)
         try:
@@ -92,6 +110,53 @@ async def save_person(hass, fields, profile_id=None):
         finally:
             state["reserving"].discard(user_id)
         return person
+
+
+async def save_tag(hass, pid, tag_id, label):
+    state = hass.data[DIRECTORY]
+    async with state["lock"]:
+        rows = people(hass)
+        person = rows.get(pid)
+        if person is None:
+            raise PersonError("not_found", "Användaren finns inte längre.")
+        if any(t["id"] == tag_id for other in rows.values() if other["id"] != pid for t in other.get("tags", [])):
+            raise PersonError("tag_conflict", "Brickans ID används redan.")
+        tags = person.get("tags", [])
+        previous = next((t for t in tags if t["id"] == tag_id), None)
+        if previous:
+            if previous["label"] != label:
+                raise PersonError("tag_conflict", "Brickans ID används redan.")
+            return previous
+        tag = {"id": tag_id, "label": label}
+        updated = {**rows, pid: {**person, "tags": [*tags, tag]}}
+        await state["store"].async_save(updated)
+        state["people"] = updated
+        return tag
+
+
+async def remove_tag(hass, pid, tag_id):
+    state = hass.data[DIRECTORY]
+    async with state["lock"]:
+        rows = people(hass)
+        person = rows.get(pid)
+        if person is None or not any(t["id"] == tag_id for t in person.get("tags", [])):
+            raise PersonError("not_found", "Brickan finns inte hos användaren.")
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if any(r["profile_id"] == pid and tag_id_for(r) == tag_id for r in held(entry.options, "rfid")):
+                raise PersonError("access_remaining", "Avsluta brickans registrering på dörrarna först.")
+        updated = {**rows, pid: {**person, "tags": [t for t in person["tags"] if t["id"] != tag_id]}}
+        await state["store"].async_save(updated)
+        state["people"] = updated
+
+
+async def import_door_tags(hass, entry):
+    """Called under the directory lock for grants written by older clients."""
+    state = hass.data[DIRECTORY]
+    rows = people(hass)
+    updated = _include_legacy_tags(rows, [entry])
+    if updated != rows:
+        await state["store"].async_save(updated)
+        state["people"] = updated
 
 
 async def remove_person(hass, pid):

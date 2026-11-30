@@ -21,7 +21,7 @@ def unlock(slot, method="rfid", **overrides):
 
 class EnrollmentTests(unittest.TestCase):
     def setUp(self):
-        self.person = {"id": "p", "name": "Johan", "slot": 12}
+        self.person = {"id": "p", "name": "Johan", "slot": 12, "user_id": 12}
         self.options = {"profiles": [self.person], "door_access": [{"id":"p", "slot":12}]}
 
     def test_atomic_reservation_resume_and_method_namespaces(self):
@@ -32,10 +32,10 @@ class EnrollmentTests(unittest.TestCase):
         self.assertEqual(len(again["rfid_credentials"]), 1)
         options, finger = enroll.reserve(again, "fingerprintsensor", self.person, "Pekfinger")
         self.assertEqual(finger["slot"], tag["slot"])
-        _, second = enroll.reserve(options, "rfid", {"id": "other", "slot": 12}, "Annan")
-        self.assertNotEqual(tag["slot"], second["slot"])
+        with self.assertRaisesRegex(ValueError, "012"):
+            enroll.reserve(options, "rfid", {"id": "other", "slot": 19, "user_id": 12}, "Annan")
 
-    def test_release_requires_local_flow_and_verified_rfid_uses_existing_revocation(self):
+    def test_release_after_manual_removal_frees_only_the_door_slot(self):
         options, row = enroll.reserve(self.options, "rfid", self.person, "tag")
         options, _ = enroll.change(options, "rfid", row["id"], "release")
         self.assertFalse(enroll.profile_has_credentials(options, "p"))
@@ -43,8 +43,9 @@ class EnrollmentTests(unittest.TestCase):
         self.assertEqual(replacement["slot"], row["slot"])
         options, _ = enroll.change(options, "rfid", replacement["id"], "ready", 1000)
         options = enroll.observe_unlock(options, unlock(row["slot"]), 1001, expected_lock_id="huvudentre")
-        with self.assertRaises(ValueError):
-            enroll.change(options, "rfid", replacement["id"], "release")
+        released, row = enroll.change(options, "rfid", replacement["id"], "release")
+        self.assertEqual(row["state"], "revoked")
+        self.assertEqual(enroll.held(released, "rfid"), [])
 
     def test_only_recent_matching_test_unlock_attaches_identity(self):
         method = "fingerprintsensor"
@@ -65,23 +66,36 @@ class EnrollmentTests(unittest.TestCase):
         released, _ = enroll.change(intent, method, row["id"], "release")
         self.assertEqual(cleanup.finish_profile_removal(released, "p", 12)["door_access"], [])
 
-    def test_skip_legacy_and_observed_slots_and_persist_occupied(self):
+    def test_rfid_uses_central_slot_and_keeps_external_conflict_until_checked(self):
         options = {**self.options, "rfid_credentials": [{"id": "old", "profile_id": "other",
                                                          "slot": 12, "state": "linked_unverified"}]}
-        options = enroll.observe_unlock(options, unlock(1), expected_lock_id="huvudentre")
-        options, row = enroll.reserve(options, "rfid", self.person, "Nya nycklar")
-        self.assertEqual(row["slot"], 2)
-        options, replacement = enroll.change(options, "rfid", row["id"], "occupied")
-        self.assertEqual(replacement["slot"], 3)
-        self.assertEqual(options["other_credential_slots"]["rfid"], [1, 2])
+        with self.assertRaisesRegex(ValueError, "012"):
+            enroll.reserve(options, "rfid", self.person, "Nya nycklar")
         self.assertEqual(enroll.held(options, "rfid")[0]["id"], "old")
+        options = enroll.observe_unlock(self.options, unlock(12), expected_lock_id="huvudentre")
+        person = {**self.person, "slot": 57}  # PIN slot left by an older installation.
+        options, row = enroll.reserve(options, "rfid", person, "Nya nycklar", tag_id="tag")
+        self.assertEqual((row["slot"], row["state"]), (12, "slot_occupied"))
+        with self.assertRaises(ValueError):
+            enroll.change(options, "rfid", row["id"], "ready")
+        self.assertIsNone(enroll.observe_unlock(options, unlock(12), expected_lock_id="huvudentre"))
+        cancelled, _ = enroll.change(options, "rfid", row["id"], "cancel")
+        self.assertEqual(cancelled["other_credential_slots"]["rfid"], [12])
+        self.assertFalse(enroll.held(cancelled, "rfid"))
+        options, resumed = enroll.change(options, "rfid", row["id"], "resume")
+        self.assertEqual((resumed["id"], resumed["slot"], resumed["state"]), (row["id"], 12, "reserved"))
+        self.assertEqual(options["other_credential_slots"]["rfid"], [])
 
     def test_full_range_never_wraps_or_uses_master_slot(self):
-        for method, limit in enroll.LIMIT.items():
-            options = {**self.options, "other_credential_slots": {method: list(range(1, limit))}}
-            options, last = enroll.reserve(options, method, self.person, "Sista")
-            self.assertEqual(last["slot"], limit)
-            options, missing = enroll.change(options, method, last["id"], "occupied")
-            self.assertIsNone(missing)
-            with self.assertRaises(enroll.NoFreeSlot):
-                enroll.reserve(options, method, self.person, "Fullt")
+        method = "fingerprintsensor"
+        limit = enroll.LIMIT[method]
+        options = {**self.options, "other_credential_slots": {method: list(range(1, limit))}}
+        options, last = enroll.reserve(options, method, self.person, "Sista")
+        self.assertEqual(last["slot"], limit)
+        options, missing = enroll.change(options, method, last["id"], "occupied")
+        self.assertIsNone(missing)
+        with self.assertRaises(enroll.NoFreeSlot):
+            enroll.reserve(options, method, self.person, "Fullt")
+        for invalid in [0, 2, 1000]:
+            with self.assertRaisesRegex(ValueError, "utanför"):
+                enroll.reserve({}, "rfid", {**self.person, "user_id": invalid}, "Bricka", min_slot=3)
