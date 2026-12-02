@@ -53,6 +53,7 @@ function physicalRows(profile) {
 }
 
 const persistentTarget = 'persistent_notification.create';
+const familyTarget = 'notify.familjens_telefoner';
 const mobileTarget = /^notify\.mobile_app_[a-z0-9_]+$/;
 const unlockMethods = {keypad:'PIN', rfid:'RFID-bricka', fingerprintsensor:'Fingeravtryck',
   zigbee:'Zigbee', self:'Låset', unattributed:'Ej identifierad', unknown:'Okänd'};
@@ -73,12 +74,22 @@ const expiryEventLabels = {
   cancelled: 'Schemalagd återkallelse avbruten',
   cleared: 'Ärendet avslutat'
 };
-const alertRuleId = entryId => `nimly_access_unlock_${entryId}`;
-const targetLabel = target => target === persistentTarget ? 'Notis i Home Assistant' : target.slice('notify.mobile_app_'.length).replaceAll('_', ' ');
+const sharedRuleId = 'nimly_access_unlock';
+function targetLabel(target) {
+  if (target === persistentTarget) return 'Notis i Home Assistant';
+  if (target === familyTarget) return 'Familjens telefoner (notify.familjens_telefoner)';
+  return target.replace(/^notify[.]mobile_app_/, '').replaceAll('_', ' ');
+}
+
+function notificationTargets(hass) {
+  const notify = hass.services.notify || {};
+  const targets = ['', persistentTarget];
+  if (notify.familjens_telefoner || (hass.states[familyTarget] && notify.send_message)) targets.push(familyTarget);
+  return targets.concat(Object.keys(notify).map(key => 'notify.' + key).filter(key => mobileTarget.test(key)).sort());
+}
 
 function notificationOptions(hass, selected) {
-  const targets = ['', persistentTarget, ...Object.keys(hass.services.notify || {})
-    .map(key => 'notify.' + key).filter(key => mobileTarget.test(key)).sort()];
+  const targets = notificationTargets(hass);
   const options = targets.map(target => `<option value="${escapeHtml(target)}" ${target === selected?'selected':''}>${escapeHtml(target ? targetLabel(target) : 'Avstängd')}</option>`);
   if (selected && !targets.includes(selected)) {
     options.push(`<option value="${escapeHtml(selected)}" selected disabled>${escapeHtml(targetLabel(selected))} (otillgänglig)</option>`);
@@ -86,38 +97,53 @@ function notificationOptions(hass, selected) {
   return options.join('');
 }
 
-function unlockAutomation(entryId, lockId) {
+function unlockAutomation() {
+  const message = "{{ trigger.event.data.profile_name }} låste upp {{ trigger.event.data.lock_name }} {{ as_local(as_datetime(trigger.event.data.at)).strftime('%Y-%m-%d %H:%M:%S') }}.";
   return {
     alias: 'Nimly Access – notis vid upplåsning',
-    description: `Personer och notismottagare väljs i Nimly Access Manager (${entryId}).`,
-    triggers: [{trigger:'event', event_type:'nimly_access_event', event_data:{entry_id:entryId, lock_id:lockId, action:'unlock'}}],
+    description: 'Upplåsningar från alla dörrar. Mottagare väljs per person och dörr i Nimly Access Manager.',
+    triggers: [{trigger:'event', event_type:'nimly_access_event', event_data:{action:'unlock'}}],
     conditions: [{condition:'template', value_template:
-      "{{ 'profile_id' in trigger.event.data and (trigger.event.data.get('notify_target') == 'persistent_notification.create' or trigger.event.data.get('notify_target', '') | regex_match('^notify[.]mobile_app_[a-z0-9_]+$')) }}"}],
-    actions: [{action:'{{ trigger.event.data.notify_target }}', data:{
-      title:'{{ trigger.event.data.lock_name }} upplåst',
-      message:"{{ trigger.event.data.profile_name }} låste upp {{ trigger.event.data.lock_name }} {{ as_local(as_datetime(trigger.event.data.at)).strftime('%Y-%m-%d %H:%M:%S') }}."
-    }}],
+      `{{ trigger.event.data.get('profile_id') and trigger.event.data.get('entry_id') and (trigger.event.data.get('notify_target') in ['${persistentTarget}', '${familyTarget}'] or trigger.event.data.get('notify_target', '') | regex_match('^notify[.]mobile_app_[a-z0-9_]+$')) }}`},
+      {condition:'template', alias:'En notis per upplåsning även om flera äldre Nimly-automationer finns', value_template:
+        `{% set ids = states.automation | selectattr('attributes.id', 'defined') | map(attribute='attributes.id') | select('string') | select('match', '^${sharedRuleId}(_.+)?$') | sort(case_sensitive=true) | list %}
+{% set previous = '${sharedRuleId}_' ~ trigger.event.data.entry_id %}
+{{ this.attributes.id == (previous if previous in ids else ids | first | default(none)) }}`}],
+    actions: [{if:[{condition:'template', value_template:`{{ trigger.event.data.notify_target == '${familyTarget}' and '${familyTarget}' in states.notify | map(attribute='entity_id') }}`}],
+      then:[{action:'notify.send_message', target:{entity_id:familyTarget}, data:{message}}],
+      else:[{action:'{{ trigger.event.data.notify_target }}', data:{title:'{{ trigger.event.data.lock_name }} upplåst', message}}]}],
     mode:'queued', max:100
   };
 }
 
 function automationState(hass, entryId) {
-  return Object.values(hass.states).find(entity => entity.entity_id.startsWith('automation.') && entity.attributes.id === alertRuleId(entryId));
+  // Match the routing condition above, including explicitly disabled legacy rules.
+  const rules = Object.values(hass.states).filter(entity => entity.entity_id?.startsWith('automation.')
+    && typeof entity.attributes.id === 'string'
+    && (entity.attributes.id === sharedRuleId || entity.attributes.id.startsWith(sharedRuleId + '_')))
+    .sort((a, b) => a.attributes.id < b.attributes.id ? -1 : 1);
+  return rules.find(entity => entity.attributes.id === sharedRuleId + '_' + entryId) ?? rules[0];
 }
 
-async function ensureUnlockAutomation(hass, entryId, lockId) {
-  const path = 'config/automation/config/' + encodeURIComponent(alertRuleId(entryId));
-  const rule = unlockAutomation(entryId, lockId);
+async function ensureUnlockAutomation(hass, entryId) {
+  const state = automationState(hass, entryId);
+  const id = state?.attributes.id ?? sharedRuleId;
+  const path = 'config/automation/config/' + encodeURIComponent(id);
+  const rule = unlockAutomation();
   const response = await hass.fetchWithAuth('/api/' + path);
   if (response.ok) {
     const existing = await response.json();
-    if (existing.description !== rule.description) throw new Error('En annan automation använder redan samma ID.');
-    const fields = ['triggers', 'conditions', 'actions', 'mode', 'max'];
+    const legacyDescription = `Personer och notismottagare väljs i Nimly Access Manager (${id.slice(sharedRuleId.length + 1)}).`;
+    if (existing.description !== rule.description && (id === sharedRuleId || existing.description !== legacyDescription)) {
+      throw new Error('En annan automation använder redan samma ID.');
+    }
+    const fields = ['description', 'triggers', 'conditions', 'actions', 'mode', 'max'];
     if (fields.every(field => JSON.stringify(existing[field]) === JSON.stringify(rule[field]))) return;
-    await hass.callApi('POST', path, {...rule, alias:existing.alias || rule.alias});
+    const {trigger, condition, action, ...settings} = existing;
+    await hass.callApi('POST', path, {...settings, ...rule, alias:existing.alias || rule.alias});
     return;
   }
-  if (response.status !== 404 || automationState(hass, entryId)) throw new Error('Kunde inte läsa automationen i Home Assistant.');
+  if (response.status !== 404 || state) throw new Error('Kunde inte läsa automationen i Home Assistant.');
   await hass.callApi('POST', path, rule);
 }
 
@@ -566,7 +592,7 @@ class NimlyAccessPanel extends HTMLElement {
     this.notice = '';
     this.render();
     try {
-      if (target) await ensureUnlockAutomation(this._hass, door.entry_id, door.lock_id);
+      if (target) await ensureUnlockAutomation(this._hass, door.entry_id);
       await this._hass.callWS({type:'nimly_access_manager/unlock_notifications', entry_id:door.entry_id, profile_id:profile.id, target});
       this.notice = target ? `Notismottagare för ${profile.name} sparad.` : `Upplåsningsnotiser för ${profile.name} avstängda.`;
       this.dialog = null;
@@ -631,13 +657,19 @@ class NimlyAccessPanel extends HTMLElement {
       const status = `${position} · ${locked ? 'Låst' : warning || 'Låsstatus okänd'}`;
       const tone = state === 'on' || warning ? 'alert' : state === 'off' && locked ? 'secure' : 'unknown';
       const name = escapeHtml(door.lock_name);
-      const action = id ? 'Ändra dörrsensor' : 'Välj dörrsensor';
-      return `<button type="button" class="door-tile door-${tone}" data-edit-contact="${escapeHtml(door.entry_id)}"
-        aria-label="${name}, ${status}. ${action}" title="${action} för ${name}">
-        <ha-icon class="door-settings" icon="mdi:cog-outline" aria-hidden="true"></ha-icon>
-        <span class="door-symbol" aria-hidden="true"><ha-icon icon="${icon}"></ha-icon></span>
-        <strong>${name}</strong><span class="door-status">${status}</span>
-      </button>`;
+      const reading = `<span class="door-symbol" aria-hidden="true"><ha-icon icon="${icon}"></ha-icon></span>
+        <strong>${name}</strong><span class="door-status">${status}</span>`;
+      const device = door.mqtt_device_id
+        ? `<a class="door-main" href="/config/devices/device/${encodeURIComponent(door.mqtt_device_id)}"
+             aria-label="${name}, ${status}. Öppna MQTT-enheten">${reading}</a>`
+        : `<div class="door-main">${reading}<span class="door-status">Enhetslänk saknas</span></div>`;
+      const settings = `Sensor- och notisinställningar för ${name}`;
+      return `<div class="door-tile door-${tone}">${device}
+        <button type="button" class="door-settings" data-edit-contact="${escapeHtml(door.entry_id)}"
+          aria-label="${settings}" title="${settings}">
+          <ha-icon icon="mdi:cog-outline" aria-hidden="true"></ha-icon>
+        </button>
+      </div>`;
     }).join('');
     return `<section class="door-overview"><h2>Dörrar</h2><div class="door-grid">${tiles}</div></section>`;
   }
@@ -687,7 +719,7 @@ class NimlyAccessPanel extends HTMLElement {
         <label>Mottagare<select id="notify-target" ${this.loading?'disabled':''}>
         ${notificationOptions(this._hass, d.target)}</select></label>
         <p class="fine">Appen skapar och uppdaterar den gemensamma automationen ”Nimly Access – notis vid upplåsning”.</p>
-        ${rule && rule.state !== 'on' ? `<p>Automationen är avstängd eller otillgänglig. <a href="/config/automation/edit/${encodeURIComponent(alertRuleId(this.data.entry_id))}">Öppna automationen i Home Assistant</a></p>` : ''}
+        ${rule && rule.state !== 'on' ? `<p>Automationen är avstängd eller otillgänglig. <a href="/config/automation/edit/${encodeURIComponent(rule.attributes.id)}">Öppna automationen i Home Assistant</a></p>` : ''}
         <div class="actions"><button data-act="cancel" ${this.loading?'disabled':''}>Avbryt</button><button class="primary" data-save-notifications ${this.loading?'disabled':''}>Spara</button></div></section>`;
     }
     if (d.type === 'newPhysical') {
@@ -904,7 +936,7 @@ class NimlyAccessPanel extends HTMLElement {
       if (target) {
         alertStatus = targetLabel(target);
         if (!rule || rule.state !== 'on') alertStatus += ' · automationen är inte aktiv i Home Assistant';
-        else if (mobileTarget.test(target) && !this._hass.services.notify?.[target.slice('notify.'.length)]) alertStatus += ' · mottagaren är otillgänglig';
+        else if (!notificationTargets(this._hass).includes(target)) alertStatus += ' · mottagaren är otillgänglig';
       }
       const scheduleIsPreview = p.schedule?.mode === 'weekly' || (p.schedule?.mode === 'range' && expiry?.profile_id !== p.id);
       return `<div data-door-entry="${escapeHtml(d.entry_id)}"><div class="lock-card">
@@ -1036,18 +1068,20 @@ class NimlyAccessPanel extends HTMLElement {
       @media(max-width:650px){.wrap{padding:14px 10px 58px}header{align-items:center}h1{font-size:23px}.header-actions .lock-summary{display:none}.people-shell{padding:14px 10px}.people-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.person-tile{padding:10px 2px}.person-avatar{width:76px;height:76px}.profile-expanded{padding:12px}.expanded-head{align-items:center}.expanded-head-actions .status-pill{display:none}.access-facts{grid-template-columns:1fr}.access-actions button{flex:1 1 calc(50% - 7px)}.diag-grid{grid-template-columns:repeat(2,1fr)}.profile-tech dl{grid-template-columns:1fr}.dateparts{grid-template-columns:1fr 1fr}.dateparts label:first-of-type{grid-column:1/-1}}
       .door-overview{margin-bottom:20px}
       .door-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(158px,calc((100% - 10px) / 2)),1fr));gap:10px;margin-top:10px}
-      .door-tile{--door-color:var(--secondary-text-color,#68727e);position:relative;display:flex;flex-direction:column;align-items:center;min-width:0;padding:16px 10px 14px;border-radius:16px;background:var(--card-background-color,#fff);text-align:center;overflow-wrap:anywhere}
+      .door-tile{--door-color:var(--secondary-text-color,#68727e);position:relative;display:grid;min-width:0}
+      .door-main{display:flex;flex-direction:column;align-items:center;min-width:0;padding:16px 10px 14px;border:1px solid var(--divider-color,#ccd3da);border-radius:16px;background:var(--card-background-color,#fff);color:inherit;text-decoration:none;text-align:center;overflow-wrap:anywhere}
       .door-tile.door-secure{--door-color:var(--success-color,#23885a)}
       .door-tile.door-alert{--door-color:var(--error-color,#c43b3b)}
-      .door-tile:hover{border-color:var(--door-color);filter:none}
-      .door-tile:focus-visible{outline:2px solid var(--primary-color,#1679c5);outline-offset:2px}
+      a.door-main:hover{border-color:var(--door-color)}
+      .door-main:focus-visible,.door-settings:focus-visible{outline:2px solid var(--primary-color,#1679c5);outline-offset:2px}
       .door-symbol{display:grid;place-items:center;width:56px;height:56px;margin-bottom:9px;border-radius:50%;color:var(--door-color);background:color-mix(in srgb,currentColor 12%,transparent)}
       .door-symbol ha-icon{--mdc-icon-size:34px;--icon-primary-color:var(--door-color);width:34px;height:34px}
-      .door-settings{--mdc-icon-size:15px;position:absolute;inset:10px 10px auto auto;width:15px;height:15px;color:var(--secondary-text-color,#68727e)}
+      .door-settings{--mdc-icon-size:18px;position:absolute;inset-block-start:1px;inset-inline-end:1px;display:grid;place-items:center;width:44px;height:44px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--secondary-text-color,#68727e)}
+      .door-settings:hover{background:var(--secondary-background-color,#f1f3f5);color:var(--primary-text-color,#17202b)}
       .door-tile strong{font-size:15px;line-height:1.3}
       .door-status{margin-top:4px;color:var(--secondary-text-color,#68727e);font-size:12px;line-height:1.4}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b8</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b10</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}

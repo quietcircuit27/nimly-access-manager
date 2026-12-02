@@ -47,6 +47,7 @@ def load_integration():
 class UnlockTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.app = load_integration()
+        self.app.devices.dr.async_get.return_value = SimpleNamespace(async_get_device=Mock(return_value=None))
         self.store = Mock(async_load=AsyncMock(return_value=[]), async_save=AsyncMock())
         self.app.Store.return_value = self.store
         self.entry = SimpleNamespace(data={}, domain=self.app.DOMAIN, entry_id="home", async_on_unload=Mock(), options={
@@ -103,6 +104,40 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         })
         return conn
 
+    async def test_overview_resolves_each_mqtt_device_by_ieee(self):
+        garage = SimpleNamespace(entry_id="garage", domain=self.app.DOMAIN, options={}, data={
+            "ieee_address": "0x00000000000000BB", "friendly_name": "Garage", "base_topic": "second_bridge"})
+        self.entries.append(garage)
+        brokers = [SimpleNamespace(entry_id="broker1"), SimpleNamespace(entry_id="broker2")]
+        self.hass.config_entries.async_entries = lambda domain: brokers if domain == "mqtt" else self.entries
+        devices = {
+            (("mqtt", "zigbee2mqtt_0x00000000000000aa"), "broker1"): SimpleNamespace(id="mqtt-front"),
+            (("mqtt", "zigbee2mqtt_0x00000000000000bb"), "broker2"): SimpleNamespace(id="mqtt-back"),
+        }
+        registry = SimpleNamespace(async_get_device_by_identifier=lambda key, broker: devices.get((key, broker)))
+        self.app.devices.dr.async_get.return_value = registry
+        conn = Mock()
+        def overview_links():
+            self.app.websocket_api.ws_status(self.hass, conn, {"id": 1, "overview": True})
+            return {d["entry_id"]: d["mqtt_device_id"] for d in conn.send_result.call_args.args[1]["doors"]}
+
+        self.assertEqual(overview_links(), {"home": "mqtt-front", "garage": "mqtt-back"})
+        garage.data["friendly_name"] = self.front["friendly_name"]
+        self.assertEqual(overview_links(), {"home": "mqtt-front", "garage": "mqtt-back"})
+        devices[(("mqtt", "zigbee2mqtt_0x00000000000000aa"), "broker2")] = SimpleNamespace(id="other")
+        del devices[(("mqtt", "zigbee2mqtt_0x00000000000000bb"), "broker2")]
+        self.assertEqual(overview_links(), {"home": None, "garage": None})
+
+    async def test_legacy_registry_links_the_pilot_door_using_its_discovered_address(self):
+        registry = self.app.devices.dr.async_get.return_value
+        registry.async_get_device.return_value = SimpleNamespace(id="mqtt-lock")
+        self.assertEqual(self.app.devices.lock_id(self.entry), "huvudentre")
+        self.assertEqual(self.app.devices.mqtt_device_id(self.hass, self.entry), "mqtt-lock")
+        registry.async_get_device.assert_called_once_with(identifiers={("mqtt", "zigbee2mqtt_0x00000000000000aa")})
+        del self.entry.data["ieee_address"]
+        self.assertIsNone(self.app.devices.mqtt_device_id(self.hass, self.entry))
+        registry.async_get_device.assert_called_once()
+
     async def test_door_contact_reminds_once_per_uninterrupted_opening(self):
         sensor = "binary_sensor.front"
         target = "notify.mobile_app_phone"
@@ -156,6 +191,66 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.services.async_call.await_count, 2)
         self.assertIn("Nimly visar låst", self.hass.services.async_call.await_args.args[2]["message"])
         self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_family_group_service_and_entity_deliver_one_open_door_reminder(self):
+        family = "notify.familjens_telefoner"
+        sensor = "binary_sensor.front"
+        states = {sensor: SimpleNamespace(state="on", attributes={"device_class": "door"}, last_changed=1)}
+        services = set()
+        self.hass.states = SimpleNamespace(get=states.get)
+        self.hass.services = SimpleNamespace(async_call=AsyncMock(), has_service=lambda d, s: (d, s) in services)
+        self.configure_contact(sensor, family).send_error.assert_called_once()
+        message = "Huvudentré har stått öppen i 5 minuter. Låsstatus okänd."
+        for service, data in [
+            ("familjens_telefoner", {"title": "Huvudentré är öppen", "message": message}),
+            ("send_message", {"entity_id": family, "message": message}),
+        ]:
+            services.clear()
+            services.add(("notify", service))
+            if service == "send_message":
+                states[family] = SimpleNamespace(state="unknown")
+            self.configure_contact(sensor, family).send_result.assert_called_once()
+            timer = self.app.door_contact.async_call_later.call_args.args[2]
+            await timer(None)
+            await timer(None)
+            self.hass.services.async_call.assert_awaited_once_with("notify", service, data, blocking=True)
+            self.hass.services.async_call.reset_mock()
+            self.configure_contact(sensor, "").send_result.assert_called_once()
+
+    async def test_family_unlock_recipient_is_scoped_to_the_reporting_door(self):
+        family = "notify.familjens_telefoner"
+        back = {**self.front, "friendly_name": "Groventré", "ieee_address": "0x00000000000000bb"}
+        entry = SimpleNamespace(domain=self.app.DOMAIN, entry_id="back", data=back, async_on_unload=Mock(),
+                                options={"door_access": [{"id": "a", "slot": 11}], "managed_slots": {"11": "a"}})
+        self.entries.append(entry)
+        await self.app.async_setup_entry(self.hass, entry)
+        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, back])))
+        await asyncio.sleep(0)
+        services = set()
+        states = {}
+        self.hass.states = SimpleNamespace(get=states.get)
+        self.hass.services = SimpleNamespace(has_service=lambda d, s: (d, s) in services)
+        def save(target):
+            conn = Mock()
+            self.app.websocket_api.ws_unlock_notifications(self.hass, conn, {
+                "id": 8, "entry_id": "back", "profile_id": "a", "target": target,
+            })
+            return conn
+        save(family).send_error.assert_called_once()
+        services.add(("notify", "familjens_telefoner"))
+        save(family).send_result.assert_called_once()
+        services.clear()
+        services.add(("notify", "send_message"))
+        states[family] = SimpleNamespace(state="unknown")
+        save(family).send_result.assert_called_once()
+        save("notify.send_message").send_error.assert_called_once()
+        unlock = dict(action="unlock", action_source_name="keypad", action_user=11)
+        self.send(**unlock)
+        self.subscription("Groventré")(SimpleNamespace(retain=False, payload=json.dumps(unlock)))
+        events = [call.args[1] for call in self.hass.bus.async_fire.call_args_list]
+        self.assertEqual([(e["lock_name"], e["profile_name"], e.get("notify_target")) for e in events], [
+            ("Huvudentré", "Anna", "notify.mobile_app_test"), ("Groventré", "Anna", family),
+        ])
 
     async def test_contact_settings_and_reload_cancel_obsolete_reminders(self):
         api = self.app.websocket_api

@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 from time import time
-import re
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
-from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id
+from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id, mqtt_device_id
 from .door_contact import lock_summary
+from .notifications import notification_service
 from .events import HISTORY_LIMIT, history_for_display
 from .pin_ops import get_runtime, submit, resolve_uncertain, verification_wait
 from .slot_allocator import SLOT_RANGES
@@ -60,6 +60,7 @@ def _status(hass, entry):
     return {
         "lock_name": lock_name(entry) if not entry.data.get("discovery_only") else "",
         "lock_id": lock_id(entry) if not entry.data.get("discovery_only") else None,
+        "mqtt_device_id": mqtt_device_id(hass, entry),
         "discovery_only": bool(entry.data.get("discovery_only")),
         "present": entry.data.get("ieee_address") in (runtime or {}).get("inventory", {}),
         **discovery_status(hass, entry),
@@ -207,11 +208,6 @@ async def ws_person_remove(hass, connection, msg):
     connection.send_result(msg["id"])
 
 
-def _available_notify_target(hass, target):
-    allowed = target == "persistent_notification.create" or re.fullmatch(r"notify\.mobile_app_[a-z0-9_]+", target)
-    return allowed and hass.services.has_service(*target.split(".", 1))
-
-
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
@@ -235,7 +231,7 @@ def ws_door_contact(hass, connection, msg):
                 or sensor.attributes.get("device_class") not in (None, "door", "garage_door", "opening", "window")):
             connection.send_error(msg["id"], "invalid_sensor", "Välj en dörrkontakt som finns i Home Assistant.")
             return
-    if target and (not entity_id or not _available_notify_target(hass, target)):
+    if target and (not entity_id or not notification_service(hass, target)):
         connection.send_error(msg["id"], "invalid_target", "Välj en dörrkontakt och en tillgänglig notismottagare.")
         return
     config = {"entity_id": entity_id, "target": target, "delay_minutes": msg["delay_minutes"]} if entity_id else {}
@@ -266,7 +262,7 @@ def ws_unlock_notifications(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
         return
     target = msg["target"]
-    if target and not _available_notify_target(hass, target):
+    if target and not notification_service(hass, target):
         connection.send_error(msg["id"], "invalid_target", "Notismottagaren är inte tillgänglig i Home Assistant.")
         return
     updated = {**profile, "unlock_notify_target": target}

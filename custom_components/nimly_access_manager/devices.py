@@ -26,6 +26,22 @@ def lock_id(entry):
     return "huvudentre" if entry.data.get("legacy") or not entry.data.get("ieee_address") else entry.data["ieee_address"]
 
 
+def mqtt_device_id(hass, entry):
+    """Resolve the lock's Zigbee2MQTT discovery identifier to its HA device page."""
+    ieee = entry.data.get("ieee_address")
+    if not ieee:
+        return None
+    identifier = ("mqtt", f"zigbee2mqtt_{ieee.lower()}")
+    registry = dr.async_get(hass)
+    if hasattr(registry, "async_get_device_by_identifier"):
+        matches = [device for broker in hass.config_entries.async_entries("mqtt")
+                   if (device := registry.async_get_device_by_identifier(identifier, broker.entry_id))]
+        return matches[0].id if len(matches) == 1 else None
+    # Older Home Assistant registries have globally unique identifiers.
+    device = registry.async_get_device(identifiers={identifier})
+    return device.id if device else None
+
+
 def supports_pin(metadata):
     return (metadata.get("model_id") in ("NimlyCode", "NimlyCodePRO") and bool(metadata.get("supported"))
             and metadata.get("writable_pin", False))

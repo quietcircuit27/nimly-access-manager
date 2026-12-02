@@ -17,29 +17,31 @@ function setup() {
   panel.refresh = async () => {};
   const preferences = new Map();
   const writes = [];
-  let installed;
+  const installed = new Map();
+  const pathPrefix = 'config/automation/config/';
   panel._hass = {
     states:{}, config:{time_zone:'Europe/Stockholm'}, services:{notify:{mobile_app_phone:{}}},
     fetchWithAuth:async path => {
-      assert.equal(path, '/api/config/automation/config/nimly_access_unlock_house');
-      return installed ? {ok:true, json:async () => structuredClone(installed)} : {status:404};
+      assert.ok(path.startsWith('/api/' + pathPrefix));
+      const rule = installed.get(path.slice(5 + pathPrefix.length));
+      return rule ? {ok:true, json:async () => structuredClone(rule)} : {status:404};
     },
     callApi:async (method, path, config) => {
       assert.equal(method, 'POST');
-      assert.equal(path, 'config/automation/config/nimly_access_unlock_house');
+      assert.ok(path.startsWith(pathPrefix));
       writes.push(config);
-      installed = structuredClone(config);
+      installed.set(path.slice(pathPrefix.length), structuredClone(config));
     },
     callWS:async msg => {
       assert.equal(msg.type, 'nimly_access_manager/unlock_notifications');
-      preferences.set(msg.profile_id, msg.target);
+      preferences.set(msg.entry_id + '/' + msg.profile_id, msg.target);
     }
   };
   const save = async (profileId, target) => {
     panel.dialog = {type:'notifications', profile:{id:profileId, name:profileId}, target};
     await panel.saveNotifications();
   };
-  return {panel, preferences, writes, save};
+  return {panel, preferences, writes, save, installed};
 }
 
 test('install once, change one recipient, disable independently and repair managed configuration', async () => {
@@ -50,14 +52,62 @@ test('install once, change one recipient, disable independently and repair manag
   assert.equal(writes.length, 1);
   const [rule] = writes;
   assert.equal(rule.triggers[0].event_type, 'nimly_access_event');
-  assert.deepEqual({...rule.triggers[0].event_data}, {entry_id:'house', lock_id:'0x1234', action:'unlock'});
-  assert.equal(preferences.get('Anna'), 'notify.mobile_app_phone');
+  assert.deepEqual({...rule.triggers[0].event_data}, {action:'unlock'});
+  const [send] = rule.actions;
+  assert.equal(send.then[0].action, 'notify.send_message');
+  assert.equal(send.then[0].target.entity_id, 'notify.familjens_telefoner');
+  assert.equal(send.else[0].action, '{{ trigger.event.data.notify_target }}');
+  assert.match(send.then[0].data.message, /trigger\.event\.data\.lock_name/);
+  assert.equal(preferences.get('house/Anna'), 'notify.mobile_app_phone');
+  panel.data = {...panel.data, entry_id:'back', lock_name:'Groventré'};
+  panel._hass.services.notify.familjens_telefoner = {};
+  await save('Anna', 'notify.familjens_telefoner');
+  assert.equal(writes.length, 1);
+  panel.data.entry_id = 'house';
   await save('Anna', '');
-  assert.deepEqual([...preferences], [['Anna',''],['Bo','persistent_notification.create']]);
+  assert.deepEqual([...preferences], [['house/Anna',''],['house/Bo','persistent_notification.create'],['back/Anna','notify.familjens_telefoner']]);
   panel._hass.fetchWithAuth = async () => ({ok:true, json:async () => ({...rule, actions:[]})});
   await save('Bo', 'notify.mobile_app_phone');
   assert.equal(writes.length, 2);
-  assert.equal(writes[1].actions[0].action, rule.actions[0].action);
+  assert.deepEqual(writes[1].actions, rule.actions);
+});
+
+test('saving the second door upgrades the existing front door rule in place, including its custom alias', async () => {
+  const {panel, writes, save, installed} = setup();
+  const id = 'nimly_access_unlock_house';
+  const entity = {entity_id:'automation.nimly', state:'on', attributes:{id}};
+  panel._hass.states[entity.entity_id] = entity;
+  installed.set(id, {alias:'Entrénotiser', trace:{stored_traces:8}, description:'Personer och notismottagare väljs i Nimly Access Manager (house).',
+    triggers:[{event_data:{entry_id:'house', lock_id:'huvudentre', action:'unlock'}}]});
+  panel.data.entry_id = 'back';
+  await save('Anna', 'notify.mobile_app_phone');
+  assert.equal(writes.length, 1);
+  assert.deepEqual([...installed.keys()], [id]);
+  assert.equal(installed.get(id).alias, 'Entrénotiser');
+  assert.deepEqual(installed.get(id).trace, {stored_traces:8});
+  assert.deepEqual({...installed.get(id).triggers[0].event_data}, {action:'unlock'});
+  await save('Bo', 'notify.mobile_app_phone');
+  assert.equal(writes.length, 1);
+  const backId = 'nimly_access_unlock_back';
+  panel._hass.states['automation.back'] = {entity_id:'automation.back', state:'off', attributes:{id:backId}};
+  panel.dialog = {type:'notifications', profile:{name:'Anna'}, target:''};
+  assert.ok(panel.renderDialog().includes('/config/automation/edit/' + backId));
+});
+
+test('family recipient is selectable as a notify service or entity and shows as unavailable if removed', () => {
+  const {panel} = setup();
+  const family = 'notify.familjens_telefoner';
+  panel.dialog = {type:'notifications', profile:{name:'Anna'}, target:family};
+  const select = /<option value="notify\.familjens_telefoner" selected>Familjens telefoner/;
+  assert.match(panel.renderDialog(), /selected disabled>Familjens telefoner/);
+  panel._hass.services.notify.familjens_telefoner = {};
+  assert.match(panel.renderDialog(), select);
+  delete panel._hass.services.notify.familjens_telefoner;
+  panel._hass.services.notify.send_message = {};
+  assert.doesNotMatch(panel.renderDialog(), select);
+  panel._hass.states[family] = {entity_id:family, attributes:{}};
+  assert.match(panel.renderDialog(), select);
+  assert.doesNotMatch(panel.renderDialog(), /<option value="notify.send_message"/);
 });
 
 test('a failed install or foreign automation preserves existing preferences', async () => {
@@ -83,7 +133,7 @@ test('door overview combines independent readings and reacts to a missing contac
   const update = states => { panel.hass = {...panel._hass, states}; };
   update({[id]:{state:'on'}});
   const open = panel.renderDoorOverview();
-  assert.match(open, /class="door-tile door-alert" data-edit-contact="house"/);
+  assert.match(open, /class="door-grid"><div class="door-tile door-alert"/);
   assert.match(open, /icon="mdi:door-open"/);
   assert.match(open, /Öppen · Låst/);
   assert.match(open, /Ingen dörrsensor · Låsstatus okänd/);
@@ -92,12 +142,12 @@ test('door overview combines independent readings and reacts to a missing contac
   assert.equal(renders, 1);
   update({[id]:{state:'off'}});
   assert.match(panel.renderDoorOverview(), /Stängd · Låst/);
-  assert.match(panel.renderDoorOverview(), /class="door-tile door-secure" data-edit-contact="house"/);
+  assert.match(panel.renderDoorOverview(), /class="door-grid"><div class="door-tile door-secure"/);
   assert.doesNotMatch(panel.renderDoorOverview(), /door-alert/);
   for (const states of [{[id]:{state:'unknown'}}, {[id]:{state:'unavailable'}}, {}]) {
     update(states);
     assert.match(panel.renderDoorOverview(), /Dörrläge okänt · Låst/);
-    assert.match(panel.renderDoorOverview(), /class="door-tile door-unknown" data-edit-contact="house"/);
+    assert.match(panel.renderDoorOverview(), /class="door-grid"><div class="door-tile door-unknown"/);
   }
   panel.dialog = {type:'doorContact'};
   update({[id]:{state:'off'}});
@@ -107,6 +157,7 @@ test('door overview combines independent readings and reacts to a missing contac
 test('door icons flag either known risk and require both readings to confirm a secure door', () => {
   const {panel} = setup();
   const id = 'binary_sensor.entre';
+  panel.data.mqtt_device_id = 'mqtt-front';
   for (const [sensor, lock, tone, label] of [
     ['off', 'LOCK', 'secure', 'Stängd · Låst'],
     ['on', 'LOCKED', 'alert', 'Öppen · Låst'],
@@ -125,7 +176,7 @@ test('door icons flag either known risk and require both readings to confirm a s
     const tile = panel.renderDoorOverview();
     assert.ok(tile.includes(`class="door-tile door-${tone}"`), label);
     assert.ok(tile.includes(`class="door-status">${label}</span>`), label);
-    assert.ok(tile.includes(`aria-label="Kontor, ${label}. ${sensor ? 'Ändra' : 'Välj'} dörrsensor"`));
+    assert.ok(tile.includes(`aria-label="Kontor, ${label}. Öppna MQTT-enheten"`));
     const icon = sensor === 'on' ? 'mdi:door-open' : sensor === 'off' ? 'mdi:door-closed' : 'mdi:door';
     assert.ok(tile.includes(`icon="${icon}"`));
   }
@@ -133,6 +184,28 @@ test('door icons flag either known risk and require both readings to confirm a s
   panel._hass.states = {[id]:{state:'off'}};
   Object.assign(panel.data, {inventory_received:true, present:false, lock_state:'locked'});
   assert.match(panel.renderDoorOverview(), /door-tile door-unknown/);
+});
+
+test('each door links to its own MQTT device and has a separate settings button', () => {
+  const {panel} = setup();
+  panel.overview = {doors:[
+    {...panel.data, mqtt_device_id:'mqtt-front'},
+    {...panel.data, entry_id:'back', lock_name:'<Bakdörr>', mqtt_device_id:'mqtt-back'},
+    {...panel.data, entry_id:'garage', lock_name:'Garage', mqtt_device_id:null}
+  ]};
+  const [front, back, garage] = panel.renderDoorOverview().split('<div class="door-tile ').slice(1);
+  for (const [tile, deviceId, entry, name] of [
+    [front, 'mqtt-front', 'house', 'Kontor'], [back, 'mqtt-back', 'back', '&lt;Bakdörr&gt;']
+  ]) {
+    assert.ok(tile.includes(`href="/config/devices/device/${deviceId}"`));
+    assert.match(tile, /<a [^>]+>\s*<span class="door-symbol"[^]*?<\/a>\s*<button /);
+    assert.ok(tile.includes(`data-edit-contact="${entry}"`));
+    assert.ok(tile.includes(`aria-label="Sensor- och notisinställningar för ${name}"`));
+    assert.match(tile, /icon="mdi:cog-outline"/);
+  }
+  assert.doesNotMatch(garage, /href=/);
+  assert.match(garage, /Enhetslänk saknas/);
+  assert.match(garage, /<button [^>]*data-edit-contact="garage"/);
 });
 
 test('selecting a sensor, enabling a reminder and disconnecting use the chosen door', () => {

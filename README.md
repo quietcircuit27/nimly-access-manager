@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b8**
+Current packaged version: **1.0.0b10**
 
 ## Adding locks
 
@@ -53,8 +53,9 @@ of a tag at the door. Fingerprint enrollment requires Code Pro.
 
 ## Door contacts
 
-Under **Dörrar**, select a door icon to configure its magnetic contact from
-Home Assistant. A green icon means the contact reports closed and Nimly reports
+Under **Dörrar**, select a door icon to open the lock's MQTT device page in
+Home Assistant. The gear on each door opens its magnetic contact and reminder
+settings. A green icon means the contact reports closed and Nimly reports
 locked. An open door, an unlocked lock or a lock fault turns the icon red.
 The icon is grey when a reading is missing and the other reading shows no
 warning. Each door also shows its position and lock state in text.
@@ -105,11 +106,16 @@ Older unidentified PIN rows may show today's mapping underneath the original
 result. Only a confirmed PIN owner triggers a personal notification. RFID and
 fingerprint unlocks use their own credential slots on the reporting door.
 
-Open a profile and select **Ändra notis**. Choose a Home Assistant notification
-or a mobile device registered with the Companion App. On the first opt-in, the
-panel uses Home Assistant's automation editor API to install **Nimly Access –
-notis vid upplåsning**. The shared automation uses the recipient configured for the
-profile at unlock time. Select **Avstängd** to stop notifications for that profile.
+Open a profile, find the door under **Åtkomstinställningar**, and select **Ändra notis**.
+Choose a Home Assistant notification, a Companion App phone, or **Familjens telefoner**
+if Home Assistant provides the `notify.familjens_telefoner` service or notify entity.
+The same group is available for open-door reminders under the gear on each door.
+
+Saving a recipient installs or updates **Nimly Access – notis vid upplåsning**.
+On upgrades, saving a recipient again updates the existing managed rule in place.
+The rule listens for unlocks across doors and uses the door name and recipient from
+the identified unlock event. Choose a recipient for each person and door you want
+to hear about. **Avstängd** turns off notifications for that person on that door.
 If the automation is disabled in Home Assistant, enable it under **Inställningar →
 Automationer och scener**. Notification delivery requires Home Assistant to
 receive the unlock while the automation and chosen destination are available.
