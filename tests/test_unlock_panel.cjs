@@ -545,6 +545,19 @@ test('profile sections keep independent open states across refreshes, profiles a
   assert.deepEqual(openStates('garage'), [false, false]);
 });
 
+test('the lock picker shows the Zigbee2MQTT publish filter even after all locks have been added', () => {
+  const {panel} = setup();
+  panel.dialog = {type:'devices'};
+  panel.overview = {inventory_received:true, available_devices:[{friendly_name:'Garage', model_id:'NimlyCode',
+    ieee_address:'0x00000000000000bb', source_entry_id:'house'}]};
+  const picker = panel.renderDialog();
+  assert.ok(picker.includes('data-add-device="0x00000000000000bb"'));
+  assert.ok(picker.includes('^last_used_pin_code$'));
+  assert.ok(picker.includes('Filtered publish attributes (filtered_attributes)'));
+  panel.overview.available_devices = [];
+  assert.ok(panel.renderDialog().includes('^last_used_pin_code$'));
+});
+
 test('adding a discovered lock refreshes the shared overview and ignores older pending status', async () => {
   const {panel} = setup();
   const old = panel.data;
@@ -564,6 +577,10 @@ test('adding a discovered lock refreshes the shared overview and ignores older p
   await earlier;
   assert.deepEqual(panel.doors.map(d => d.entry_id), ['house', 'second']);
   assert.equal(panel.data.entry_id, 'house');
+  panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
+  Panel.prototype.render.call(panel);
+  assert.match(panel.shadowRoot.innerHTML, /role="status">Garage har lagts till\./);
+  assert.ok(panel.shadowRoot.innerHTML.includes('^last_used_pin_code$'));
   assert.deepEqual(calls, [
     {type:'nimly_access_manager/status', overview:true},
     {type:'nimly_access_manager/device_add', entry_id:'house', ieee_address:'0x00000000000000bb'},

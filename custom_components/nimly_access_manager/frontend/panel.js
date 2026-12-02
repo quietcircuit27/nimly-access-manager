@@ -58,6 +58,9 @@ const mobileTarget = /^notify\.mobile_app_[a-z0-9_]+$/;
 const unlockMethods = {keypad:'PIN', rfid:'RFID-bricka', fingerprintsensor:'Fingeravtryck',
   zigbee:'Zigbee', self:'Låset', unattributed:'Ej identifierad', unknown:'Okänd'};
 const doorLockWarnings = {unlock:'Upplåst', unlocked:'Upplåst', not_fully_locked:'Inte helt låst', jammed:'Låset har fastnat'};
+const lastPinFilterHint = 'Öppna låsets inställningar i Zigbee2MQTT. Lägg till ^last_used_pin_code$ under '
+  + 'Filtered publish attributes (filtered_attributes) och spara. Då får Home Assistant nya statusmeddelanden '
+  + 'utan den senast använda PIN-koden.';
 const expiryEventLabels = {
   armed: 'Återkallelse schemalagd',
   due: 'Sluttiden nådd',
@@ -277,10 +280,15 @@ class NimlyAccessPanel extends HTMLElement {
   async addDevice(ieee, sourceEntryId) {
     if (this.loading) return;
     this.loading = true;
+    this.error = '';
+    this.notice = '';
+    this.render();
     try {
-      await this._hass.callWS({type:'nimly_access_manager/device_add', entry_id:sourceEntryId, ieee_address:ieee});
+      const {entry_id: addedEntryId} = await this._hass.callWS({type:'nimly_access_manager/device_add', entry_id:sourceEntryId, ieee_address:ieee});
       this.dialog = null;
       await this.refresh(true);
+      const added = this.doors.find(door => door.entry_id === addedEntryId);
+      this.notice = `${added?.lock_name || ieee} har lagts till. ${lastPinFilterHint}`;
     } catch (err) {
       this.error = err.message || 'Kunde inte lägga till låset.';
     } finally {
@@ -377,6 +385,7 @@ class NimlyAccessPanel extends HTMLElement {
       }, true);
     }
     root.querySelector('[data-devices]')?.addEventListener('click', () => {
+      this.notice = '';
       this.dialog = {type:'devices'};
       this.render();
     });
@@ -794,6 +803,7 @@ class NimlyAccessPanel extends HTMLElement {
     if (d.type === 'devices') {
       const devices = (this.overview ?? this.data)?.available_devices || [];
       return `<section class="modal"><h2>Lägg till lås</h2>
+        <p class="alert">${lastPinFilterHint}</p>
         ${devices.length ? devices.map(device => `<div class="credential-row"><div><strong>${escapeHtml(device.friendly_name)}</strong><br>
           <small>${escapeHtml(device.model_id)} · ${escapeHtml(device.ieee_address)}</small></div>
           <button data-add-device="${escapeHtml(device.ieee_address)}" data-source-entry="${escapeHtml(device.source_entry_id)}" ${this.loading?'disabled':''}>Lägg till</button></div>`).join('')
@@ -1170,10 +1180,10 @@ class NimlyAccessPanel extends HTMLElement {
       .door-tile strong{font-size:15px;line-height:1.3}
       .door-status{margin-top:4px;color:var(--secondary-text-color,#68727e);font-size:12px;line-height:1.4}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b12</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b13</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
-      ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}
+      ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert" role="status">${escapeHtml(this.notice)}</p>`:''}
       ${!this.dialog ? this.renderDoorOverview() : ''}
       ${!this.dialog ? doors.map(renderDoorAlerts).join('') : ''}
       ${this.dialog ? this.renderDialog() : !d ? '' : `<section class="people-shell"><div class="people-shell-head"><div><h2>Användare</h2><p class="muted">Tryck på en person för att visa access och inställningar.</p></div><button class="primary" data-act="create">+ Lägg till</button></div>${groups}</section>`}

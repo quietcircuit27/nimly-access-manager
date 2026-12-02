@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b12**
+Current packaged version: **1.0.0b13**
 
 ## Adding locks
 
@@ -50,6 +50,19 @@ accepts a matching late event during the two-minute waiting period measured
 from the request. If the result remains unknown, test the code at the door
 and record the outcome in the panel. Both models support guided enrollment
 of a tag at the door. Fingerprint enrollment requires Code Pro.
+
+### Keeping the last PIN out of Home Assistant
+
+Nimly Access Manager stores the person's slot and the lock's acknowledgement.
+It sends the PIN digits to the lock in an MQTT programming command with `retain` disabled.
+Zigbee2MQTT can separately report the digits used at the keypad in
+`last_used_pin_code`. [Nimly device reference](https://www.zigbee2mqtt.io/devices/Nimly.html#last-used-pin-code-text)
+
+For each door, open the lock's settings in Zigbee2MQTT, add `^last_used_pin_code$`
+to **Filtered publish attributes** (`filtered_attributes`) and save. To keep the
+same field out of Zigbee2MQTT's state cache, also add the pattern to `filtered_cache`.
+The publish filter applies to future state messages. Previous values can still
+appear in Home Assistant history. [Zigbee2MQTT device settings](https://www.zigbee2mqtt.io/guide/configuration/devices-groups.html)
 
 ## Door contacts
 

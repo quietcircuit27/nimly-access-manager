@@ -333,8 +333,14 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.app.mqtt.async_publish.assert_not_awaited()
 
     async def test_programming_event_updates_pin_without_manual_confirmation(self):
-        error = await self.app.submit(self.hass, self.entry, 12, "add", "4321", profile_id="b")
+        pin = "87654321"
+        error = await self.app.submit(self.hass, self.entry, 12, "add", pin, profile_id="b")
         self.assertIsNone(error)
+        publication = self.app.mqtt.async_publish.await_args
+        self.assertEqual(json.loads(publication.args[2])["pin_code"]["pin_code"], int(pin))
+        self.assertIs(publication.kwargs["retain"], False)
+        self.assertEqual(set(self.entry.options["pin_inflight"]), {"kind", "slot", "profile_id", "started_at"})
+        self.assertNotIn(pin, json.dumps(self.entry.options))
         self.send(action="pin_code_changed", action_user=12, retained=True)
         self.send(action="pin_code_changed", action_user=11)
         self.send(action="pin_code_deleted", action_user=12)
@@ -344,6 +350,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime["pin_status"]["state"], "acknowledged")
         self.assertEqual(self.entry.options["managed_slots"]["12"], "b")
         self.assertNotIn("pin_inflight", self.entry.options)
+        self.assertNotIn(pin, json.dumps([self.entry.options, self.person_store.async_load.return_value]))
         self.assertFalse(self.app.websocket_api._status(self.hass, self.entry)["pin_blocked"])
         self.app.mqtt.async_publish.assert_awaited_once()
 
@@ -771,7 +778,8 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.app.mqtt.async_publish.assert_not_awaited()
 
     def test_duplicate_retained_telemetry_and_snapshot(self):
-        unlock = dict(action="unlock", action_source_name="keypad", action_user=11, last_used_pin_code="SECRET")
+        pin = "24681357"
+        unlock = dict(action="unlock", action_source_name="keypad", action_user=11, last_used_pin_code=pin)
         self.send(retained=True, **unlock)
         self.send(last_unlock_source="rfid", last_unlock_user="11", lock_state="unlocked")
         self.assertEqual(self.runtime["unlock_history"], [])
@@ -780,6 +788,9 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.hass.bus.async_fire.assert_called_once()
         _, event = self.hass.bus.async_fire.call_args.args
         self.assertEqual((event["profile_id"], event["notify_target"]), ("a", "notify.mobile_app_test"))
+        self.assertNotIn("last_used_pin_code", self.runtime["lock"]["telemetry"])
+        snapshot = self.store.async_delay_save.call_args.args[0]()
+        self.assertNotIn(pin, json.dumps([event, snapshot, self.app.websocket_api._status(self.hass, self.entry)]))
         first, = self.runtime["unlock_history"]
         self.assertEqual(set(first), {"at", "lock_id", "method", "user_slot", "profile_id", "profile_name"})
         self.assertEqual(first["profile_name"], "Anna")
