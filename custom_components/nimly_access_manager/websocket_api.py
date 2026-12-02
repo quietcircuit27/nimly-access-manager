@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
 from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id
+from .door_contact import lock_summary
 from .events import HISTORY_LIMIT, history_for_display
 from .pin_ops import get_runtime, submit, resolve_uncertain, verification_wait
 from .slot_allocator import SLOT_RANGES
@@ -86,6 +87,8 @@ def _status(hass, entry):
         "battery": telemetry.get("battery"),
         "linkquality": telemetry.get("linkquality"),
         "lock_state": telemetry.get("lock_state"),
+        "lock_summary": lock_summary(telemetry),
+        "door_contact": entry.options.get("door_contact", {}),
         "pin_status": runtime.get("pin_status", {"state":"unavailable"}) if runtime else {"state":"unavailable"},
         "last_rfid_event": runtime.get("last_rfid_event") if runtime else None,
         "rfid_operation": entry.options.get("rfid_operation"),
@@ -204,6 +207,49 @@ async def ws_person_remove(hass, connection, msg):
     connection.send_result(msg["id"])
 
 
+def _available_notify_target(hass, target):
+    allowed = target == "persistent_notification.create" or re.fullmatch(r"notify\.mobile_app_[a-z0-9_]+", target)
+    return allowed and hass.services.has_service(*target.split(".", 1))
+
+
+@callback
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "nimly_access_manager/door_contact",
+    vol.Required("entry_id"): str,
+    vol.Required("entity_id"): str,
+    vol.Required("target"): str,
+    vol.Required("delay_minutes"): vol.All(int, vol.Range(min=1, max=1440)),
+})
+def ws_door_contact(hass, connection, msg):
+    entry = _entry(hass, msg)
+    runtime = get_runtime(hass, entry) if entry else None
+    if not runtime or "door_reminder" not in runtime:
+        connection.send_error(msg["id"], "not_found", "Dörren är inte tillgänglig.")
+        return
+    old = entry.options.get("door_contact", {})
+    entity_id, target = msg["entity_id"], msg["target"]
+    if entity_id and entity_id != old.get("entity_id"):
+        sensor = hass.states.get(entity_id)
+        if (not entity_id.startswith("binary_sensor.") or sensor is None
+                or sensor.attributes.get("device_class") not in (None, "door", "garage_door", "opening", "window")):
+            connection.send_error(msg["id"], "invalid_sensor", "Välj en dörrkontakt som finns i Home Assistant.")
+            return
+    if target and (not entity_id or not _available_notify_target(hass, target)):
+        connection.send_error(msg["id"], "invalid_target", "Välj en dörrkontakt och en tillgänglig notismottagare.")
+        return
+    config = {"entity_id": entity_id, "target": target, "delay_minutes": msg["delay_minutes"]} if entity_id else {}
+    if old != config:
+        options = dict(entry.options)
+        if config:
+            options["door_contact"] = config
+        else:
+            options.pop("door_contact", None)
+        hass.config_entries.async_update_entry(entry, options=options)
+        runtime["door_reminder"].configure()
+    connection.send_result(msg["id"])
+
+
 @callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
@@ -220,10 +266,7 @@ def ws_unlock_notifications(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
         return
     target = msg["target"]
-    if target and (
-        (target != "persistent_notification.create" and not re.fullmatch(r"notify\.mobile_app_[a-z0-9_]+", target))
-        or not hass.services.has_service(*target.split(".", 1))
-    ):
+    if target and not _available_notify_target(hass, target):
         connection.send_error(msg["id"], "invalid_target", "Notismottagaren är inte tillgänglig i Home Assistant.")
         return
     updated = {**profile, "unlock_notify_target": target}
@@ -813,6 +856,7 @@ def ws_external_access_set(hass, connection, msg):
 
 
 def register(hass: HomeAssistant):
+    websocket_api.async_register_command(hass, ws_door_contact)
     websocket_api.async_register_command(hass, ws_unlock_notifications)
     for command in (ws_tag_create, ws_tag_remove, ws_person_remove, ws_device_add, ws_enroll, ws_enrollment_change, ws_external_access_set, ws_rfid_link, ws_rfid_revoke, ws_rfid_resolve, ws_status, ws_profile_save, ws_profile_mark_empty, ws_profile_delete, ws_profile_delete_cancel, ws_pin_submit, ws_pin_resolve, ws_schedule_save, ws_expiry_arm, ws_expiry_cancel, ws_expiry_reconcile):
         websocket_api.async_register_command(hass, command)

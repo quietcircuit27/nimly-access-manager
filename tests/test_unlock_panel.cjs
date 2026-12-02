@@ -73,6 +73,73 @@ test('a failed install or foreign automation preserves existing preferences', as
   assert.equal(preferences.size, 0);
 });
 
+test('door overview combines independent readings and reacts to a missing contact', () => {
+  const {panel} = setup();
+  const id = 'binary_sensor.entre';
+  const front = {...panel.data, lock_state:'locked', lock_summary:'Nimly visar låst', door_contact:{entity_id:id}};
+  panel.overview = {doors:[front, {...panel.data, entry_id:'back', lock_name:'<Bakdörr>'}]};
+  let renders = 0;
+  panel.render = () => ++renders;
+  const update = states => { panel.hass = {...panel._hass, states}; };
+  update({[id]:{state:'on'}});
+  const open = panel.renderDoorOverview();
+  assert.match(open, /class="door-reading door-warning"/);
+  assert.match(open, /<strong>Öppen<\/strong> · Nimly visar låst/);
+  assert.match(open, /Ingen dörrsensor · Låsstatus okänd/);
+  assert.match(open, /&lt;Bakdörr&gt;/);
+  update({[id]:{state:'on'}, 'sensor.light':{state:'45'}});
+  assert.equal(renders, 1);
+  update({[id]:{state:'off'}});
+  assert.match(panel.renderDoorOverview(), /Stängd · Nimly visar låst/);
+  assert.doesNotMatch(panel.renderDoorOverview(), /door-warning/);
+  for (const states of [{[id]:{state:'unknown'}}, {[id]:{state:'unavailable'}}, {}]) {
+    update(states);
+    assert.match(panel.renderDoorOverview(), /Dörrläge okänt · Nimly visar låst/);
+  }
+  panel.dialog = {type:'doorContact'};
+  update({[id]:{state:'off'}});
+  assert.equal(renders, 5);
+});
+
+test('selecting a sensor, enabling a reminder and disconnecting use the chosen door', () => {
+  const {panel} = setup();
+  const id = 'binary_sensor.back';
+  panel.overview = {doors:[panel.data, {...panel.data, entry_id:'back', lock_name:'Groventré'}]};
+  panel._hass.states = {
+    [id]:{entity_id:id, attributes:{device_class:'window', friendly_name:'<Dörrkontakt>'}},
+    'binary_sensor.motion':{entity_id:'binary_sensor.motion', attributes:{device_class:'motion'}}
+  };
+  const edit = {dataset:{editContact:'back'}};
+  const handlers = {};
+  const controls = ['#door-contact','#door-target','#door-delay','[data-contact-form]'];
+  panel.shadowRoot = {
+    querySelectorAll: selector => selector === '[data-edit-contact]' ? [edit] : [],
+    querySelector: selector => controls.includes(selector)
+      ? {addEventListener:(_event, fn) => { handlers[selector] = fn; }} : null
+  };
+  let command;
+  panel.run = msg => { command = {...msg}; };
+  panel.bindEvents();
+  edit.onclick();
+  assert.match(panel.renderDialog(), /Dörrsensor för Groventré/);
+  assert.match(panel.renderDialog(), /&lt;Dörrkontakt&gt;/);
+  assert.doesNotMatch(panel.renderDialog(), /binary_sensor.motion|id="door-target"/);
+  handlers['#door-contact']({target:{value:id}});
+  assert.match(panel.renderDialog(), /<option value="" selected>Avstängd/);
+  handlers['#door-target']({target:{value:'notify.mobile_app_phone'}});
+  assert.match(panel.renderDialog(), /id="door-delay"[^>]+value="5"/);
+  handlers['#door-delay']({target:{value:'8'}});
+  handlers['[data-contact-form]']({preventDefault() {}});
+  assert.deepEqual(command, {type:'nimly_access_manager/door_contact', entry_id:'back', entity_id:id,
+    target:'notify.mobile_app_phone', delay_minutes:8});
+  delete panel._hass.states[id];
+  assert.match(panel.renderDialog(), /binary_sensor.back \(otillgänglig\)/);
+  handlers['#door-contact']({target:{value:''}});
+  handlers['[data-contact-form]']({preventDefault() {}});
+  assert.equal(command.entity_id, '');
+  assert.equal(command.target, '');
+});
+
 test('history filter preserves historical identities, escapes names and renders local time', () => {
   const {panel} = setup();
   panel.data.unlock_history = [

@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b6**
+Current packaged version: **1.0.0b7**
 
 ## Adding locks
 
@@ -50,6 +50,19 @@ accepts a matching late event during the two-minute waiting period measured
 from the request. If the result remains unknown, test the code at the door
 and record the outcome in the panel. Both models support guided enrollment
 of a tag at the door. Fingerprint enrollment requires Code Pro.
+
+## Door contacts
+
+Under **Dörrar**, choose **Välj dörrsensor** beside the door and select its
+magnetic contact from Home Assistant. The panel shows the contact reading
+alongside the reported Nimly lock state and highlights an open door whose lock
+reports locked. An unavailable or missing contact shows **Dörrläge okänt**.
+
+Reminders are off by default. Choose a notification recipient and how many
+minutes the door may stay open (default 5). Home Assistant sends one reminder
+per continuous opening, even with the panel closed. Closing the door or losing
+the contact reading cancels the timer. If the contact already reports open
+when monitoring starts or its settings change, a fresh countdown starts.
 
 ## RFID tags
 

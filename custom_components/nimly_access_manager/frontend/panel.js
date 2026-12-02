@@ -75,6 +75,16 @@ const expiryEventLabels = {
 const alertRuleId = entryId => `nimly_access_unlock_${entryId}`;
 const targetLabel = target => target === persistentTarget ? 'Notis i Home Assistant' : target.slice('notify.mobile_app_'.length).replaceAll('_', ' ');
 
+function notificationOptions(hass, selected) {
+  const targets = ['', persistentTarget, ...Object.keys(hass.services.notify || {})
+    .map(key => 'notify.' + key).filter(key => mobileTarget.test(key)).sort()];
+  const options = targets.map(target => `<option value="${escapeHtml(target)}" ${target === selected?'selected':''}>${escapeHtml(target ? targetLabel(target) : 'Avstängd')}</option>`);
+  if (selected && !targets.includes(selected)) {
+    options.push(`<option value="${escapeHtml(selected)}" selected disabled>${escapeHtml(targetLabel(selected))} (otillgänglig)</option>`);
+  }
+  return options.join('');
+}
+
 function unlockAutomation(entryId, lockId) {
   return {
     alias: 'Nimly Access – notis vid upplåsning',
@@ -131,10 +141,13 @@ class NimlyAccessPanel extends HTMLElement {
     this.historyCount = 10;
   }
   set hass(value) {
+    const previous = this._hass;
     this._hass = value;
     if (!this.data && !this.fetching) this.refresh();
-    // Do not rebuild the full panel for every unrelated Home Assistant state update.
-    // Nimly data is refreshed by the integration's own polling below.
+    else if (!this.dialog && this.doors.some(door => {
+      const id = door.door_contact?.entity_id;
+      return id && value.states[id]?.state !== previous?.states[id]?.state;
+    })) this.render();
   }
   get doors() {
     return this.overview?.doors ?? (this.data && !this.data.discovery_only ? [this.data] : []);
@@ -286,6 +299,30 @@ class NimlyAccessPanel extends HTMLElement {
       this.render();
     });
     root.querySelectorAll('[data-add-device]').forEach(el => el.onclick = () => this.addDevice(el.dataset.addDevice, el.dataset.sourceEntry));
+    root.querySelectorAll('[data-edit-contact]').forEach(el => el.onclick = () => {
+      const door = this.doors.find(item => item.entry_id === el.dataset.editContact);
+      if (!door) return;
+      const config = door.door_contact || {};
+      this.dialog = {type:'doorContact', entryId:door.entry_id, name:door.lock_name,
+        sensor:config.entity_id || '', target:config.target || '', minutes:config.delay_minutes ?? 5};
+      this.render();
+    });
+    root.querySelector('#door-contact')?.addEventListener('change', event => {
+      this.dialog.sensor = event.target.value;
+      if (!this.dialog.sensor) this.dialog.target = '';
+      this.render();
+    });
+    root.querySelector('#door-target')?.addEventListener('change', event => {
+      this.dialog.target = event.target.value;
+      this.render();
+    });
+    root.querySelector('#door-delay')?.addEventListener('input', event => { this.dialog.minutes = event.target.value; });
+    root.querySelector('[data-contact-form]')?.addEventListener('submit', event => {
+      event.preventDefault();
+      const {entryId, sensor, target, minutes} = this.dialog;
+      this.run({type:'nimly_access_manager/door_contact', entry_id:entryId, entity_id:sensor,
+        target, delay_minutes:target ? Number(minutes) : 5});
+    });
     root.querySelector('[data-act="refresh"]')?.addEventListener('click', () => this.refresh());
     root.querySelector('[data-act="create"]')?.addEventListener('click', () => this.openEditor(null));
     root.querySelector('[data-history-person]')?.addEventListener('change', e => {
@@ -580,9 +617,36 @@ class NimlyAccessPanel extends HTMLElement {
       <tbody>${matches.slice(0, this.historyCount).map(row => `<tr><td><time datetime="${escapeHtml(row.at)}">${escapeHtml(format.format(new Date(row.at)))}</time></td><td>${userCell(row)}</td><td>${escapeHtml(row.door)}</td><td>${escapeHtml(unlockMethods[row.method] || 'Okänd')}</td><td>${escapeHtml(row.user_slot ?? '–')}</td></tr>`).join('')}</tbody></table></div>` : '<p>Inga registrerade upplåsningar för det här urvalet.</p>'}
       ${matches.length > this.historyCount ? '<button data-history-more>Visa fler upplåsningar</button>' : ''}</div></details>`;
   }
+  renderDoorOverview() {
+    if (!this.doors.length) return '';
+    return `<section class="door-overview"><h2>Dörrar</h2>${this.doors.map(door => {
+      const id = door.door_contact?.entity_id;
+      const state = id && this._hass?.states?.[id]?.state;
+      let position = 'Ingen dörrsensor';
+      if (id) position = state === 'on' ? 'Öppen' : state === 'off' ? 'Stängd' : 'Dörrläge okänt';
+      const mismatch = state === 'on' && ['lock','locked'].includes(door.lock_state?.toLowerCase());
+      return `<div class="door-reading${mismatch ? ' door-warning' : ''}">
+        <div><strong>${escapeHtml(door.lock_name)}</strong><p>${mismatch ? '<strong>Öppen</strong>' : position} · ${escapeHtml(door.lock_summary || 'Låsstatus okänd')}</p></div>
+        <button data-edit-contact="${escapeHtml(door.entry_id)}">${id ? 'Ändra dörrsensor' : 'Välj dörrsensor'}</button>
+      </div>`;
+    }).join('')}</section>`;
+  }
   renderDialog() {
     const d = this.dialog;
     if (!d) return '';
+    if (d.type === 'doorContact') {
+      const types = [undefined, null, 'door', 'garage_door', 'opening', 'window'];
+      const sensors = Object.values(this._hass.states).filter(s => s.entity_id.startsWith('binary_sensor.')
+        && types.includes(s.attributes.device_class)).sort((a,b) =>
+        (a.attributes.friendly_name || a.entity_id).localeCompare(b.attributes.friendly_name || b.entity_id, 'sv'));
+      return `<form class="modal" data-contact-form><h2>Dörrsensor för ${escapeHtml(d.name)}</h2>
+        <label>Magnetkontakt<select id="door-contact" ${this.loading?'disabled':''}><option value="">Ingen dörrsensor</option>
+        ${sensors.map(s => `<option value="${escapeHtml(s.entity_id)}" ${s.entity_id === d.sensor?'selected':''}>${escapeHtml(s.attributes.friendly_name || s.entity_id)}${s.attributes.friendly_name ? ' · ' + escapeHtml(s.entity_id) : ''}</option>`).join('')}
+        ${d.sensor && !sensors.some(s => s.entity_id === d.sensor) ? `<option value="${escapeHtml(d.sensor)}" selected>${escapeHtml(d.sensor)} (otillgänglig)</option>` : ''}</select></label>
+        ${d.sensor ? `<label>Påminnelse vid öppen dörr<select id="door-target" ${this.loading?'disabled':''}>${notificationOptions(this._hass, d.target)}</select></label>` : ''}
+        ${d.sensor && d.target ? `<label>Påminn efter (minuter)<input id="door-delay" type="number" min="1" max="1440" step="1" required value="${escapeHtml(d.minutes)}" ${this.loading?'disabled':''}></label>` : ''}
+        <div class="actions"><button type="button" data-act="cancel" ${this.loading?'disabled':''}>Avbryt</button><button type="submit" class="primary" ${this.loading?'disabled':''}>Spara</button></div></form>`;
+    }
     if (d.type === 'newTag') {
       return `<section class="modal"><h2>Lägg till bricka för ${escapeHtml(d.profile.name)}</h2>
         <p>RFID-plats ${escapeHtml(padSlot(d.profile.user_id))} på varje dörr.</p>
@@ -608,13 +672,10 @@ class NimlyAccessPanel extends HTMLElement {
         <div class="actions"><button data-act="cancel" ${this.loading?'disabled':''}>Stäng</button></div></section>`;
     }
     if (d.type === 'notifications') {
-      const targets = ['', persistentTarget, ...Object.keys(this._hass.services.notify || {}).map(key => 'notify.' + key).filter(key => mobileTarget.test(key)).sort()];
-      const unavailable = d.target && !targets.includes(d.target);
       const rule = automationState(this._hass, this.data.entry_id);
       return `<section class="modal"><h2>Notis vid upplåsning</h2><p>Välj var du vill få en notis varje gång ${escapeHtml(d.profile.name)} låser upp ${escapeHtml(this.data.lock_name)}.</p>
         <label>Mottagare<select id="notify-target" ${this.loading?'disabled':''}>
-        ${targets.map(target => `<option value="${escapeHtml(target)}" ${target === d.target?'selected':''}>${escapeHtml(target ? targetLabel(target) : 'Avstängd')}</option>`).join('')}
-        ${unavailable ? `<option value="${escapeHtml(d.target)}" selected disabled>${escapeHtml(targetLabel(d.target))} (otillgänglig)</option>` : ''}</select></label>
+        ${notificationOptions(this._hass, d.target)}</select></label>
         <p class="fine">Appen skapar och uppdaterar den gemensamma automationen ”Nimly Access – notis vid upplåsning”.</p>
         ${rule && rule.state !== 'on' ? `<p>Automationen är avstängd eller otillgänglig. <a href="/config/automation/edit/${encodeURIComponent(alertRuleId(this.data.entry_id))}">Öppna automationen i Home Assistant</a></p>` : ''}
         <div class="actions"><button data-act="cancel" ${this.loading?'disabled':''}>Avbryt</button><button class="primary" data-save-notifications ${this.loading?'disabled':''}>Spara</button></div></section>`;
@@ -963,12 +1024,14 @@ class NimlyAccessPanel extends HTMLElement {
       .diagnostics{margin-top:18px;border:1px solid var(--divider-color,#d9dde2);border-radius:14px;background:var(--card-background-color,#fff);overflow:hidden}.diagnostics>summary{cursor:pointer;padding:15px 17px;font-weight:700;list-style:none;display:flex;align-items:center;justify-content:space-between}.diagnostics>summary::-webkit-details-marker{display:none}.diagnostics>summary::after{content:'›';font-size:24px;line-height:1;transform:rotate(90deg);transition:transform .15s}.diagnostics[open]>summary::after{transform:rotate(-90deg)}.diagnostic-body{border-top:1px solid var(--divider-color,#e2e5e8);padding:16px}.diag-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px}.diag-grid div{background:var(--secondary-background-color,#f4f6f7);border-radius:9px;padding:9px}.diag-grid span{display:block;font-size:10px;text-transform:uppercase;color:var(--secondary-text-color,#68727e)}.diag-grid strong{display:block;font-size:12px;margin-top:3px}.diag-table-wrap{overflow-x:auto}.diag-table-wrap table{width:100%;border-collapse:collapse;text-align:left;font-size:12px}.diag-table-wrap th,.diag-table-wrap td{padding:7px;border-bottom:1px solid var(--divider-color,#e2e5e8);white-space:nowrap}.pilot-note{font-size:12px;color:var(--secondary-text-color,#68727e);line-height:1.55;margin:14px 2px 0}
       .device-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}.device-controls select{font:inherit;max-width:100%}.history{margin-top:18px}.history select{max-width:100%;font:inherit;color:inherit;background:var(--card-background-color,#fff)}.history [data-history-more]{margin-top:10px}
       @media(max-width:650px){.wrap{padding:14px 10px 58px}header{align-items:center}h1{font-size:23px}.header-actions .lock-summary{display:none}.people-shell{padding:14px 10px}.people-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.person-tile{padding:10px 2px}.person-avatar{width:76px;height:76px}.profile-expanded{padding:12px}.expanded-head{align-items:center}.expanded-head-actions .status-pill{display:none}.access-facts{grid-template-columns:1fr}.access-actions button{flex:1 1 calc(50% - 7px)}.diag-grid{grid-template-columns:repeat(2,1fr)}.profile-tech dl{grid-template-columns:1fr}.dateparts{grid-template-columns:1fr 1fr}.dateparts label:first-of-type{grid-column:1/-1}}
+      .door-overview{margin-bottom:18px}.door-reading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;margin-top:8px;padding:12px 14px;border:1px solid var(--divider-color,#d9dde2);border-radius:12px;background:var(--card-background-color,#fff)}.door-reading p{margin:4px 0 0}.door-warning{border-inline-start:4px solid var(--warning-color,#ef9c00)}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b6</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b7</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}
       ${!this.dialog ? doors.map(renderDoorAlerts).join('') : ''}
+      ${!this.dialog ? this.renderDoorOverview() : ''}
       ${this.dialog ? this.renderDialog() : !d ? '' : `<section class="people-shell"><div class="people-shell-head"><div><h2>Användare</h2><p class="muted">Tryck på en person för att visa access och inställningar.</p></div><button class="primary" data-act="create">+ Lägg till</button></div>${groups}</section>`}
       ${d && !d.discovery_only && !this.dialog ? this.renderHistory() : ''}
       ${doors.length && !this.dialog ? `<details class="diagnostics" data-diagnostics ${this.diagnosticsOpen ? 'open' : ''}><summary>Diagnostik och systeminformation</summary><div class="diagnostic-body">${doors.map(renderDiagnostics).join('')}</div></details>` : ''}

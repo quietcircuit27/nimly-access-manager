@@ -18,6 +18,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, SIGNAL_UPDATE, LEGACY_EXTERNAL_LOCKS
 from .devices import async_watch_devices, lock_id, lock_name
+from .door_contact import DoorReminder
 from .safe_data import filter_state
 from .events import HISTORY_LIMIT, append_unlock, normalized_event
 from .enrollment import observe_unlock
@@ -52,7 +53,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b6",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b7",
         require_admin=True,
     )
     return True
@@ -111,6 +112,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             safe = filter_state(json.loads(msg.payload))
         except (ValueError, TypeError):
             return
+        if "state" in safe and "lock_state" not in safe:
+            safe["lock_state"] = safe["state"]
         state["lock"]["telemetry"].update(safe)
         receipt = acknowledge(state, safe, retained=getattr(msg, "retain", False))
         if receipt is not None:
@@ -232,6 +235,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.async_on_unload(task.cancel)
 
     await async_watch_devices(hass, entry, state, receive_state)
+    reminder = state["door_reminder"] = DoorReminder(hass, entry, state)
+    reminder.configure()
+    entry.async_on_unload(reminder.stop)
     entry.async_on_unload(async_track_time_interval(hass, check_expiry, timedelta(seconds=15)))
     if state["lock"]["metadata"]:
         check_expiry(None)

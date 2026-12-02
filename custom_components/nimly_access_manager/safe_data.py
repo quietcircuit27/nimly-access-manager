@@ -25,7 +25,7 @@ def filter_state(payload: object) -> dict:
             if isinstance(value, (str, int)) and str(value).isdigit() and len(str(value)) <= 5:
                 out[key] = str(value)
         elif key in ("state", "lock_state"):
-            if isinstance(value, str) and value.upper() in {"LOCK", "UNLOCK", "LOCKED", "UNLOCKED", "JAMMED", "UNKNOWN"}:
+            if isinstance(value, str) and value.upper() in {"LOCK", "UNLOCK", "LOCKED", "UNLOCKED", "NOT_FULLY_LOCKED", "JAMMED", "UNKNOWN"}:
                 out[key] = value
     return out
 

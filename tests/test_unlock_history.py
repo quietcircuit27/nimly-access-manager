@@ -28,7 +28,9 @@ def load_integration():
         "voluptuous": Mock(),
         "homeassistant": SimpleNamespace(config_entries=config_entries),
         "homeassistant.helpers": SimpleNamespace(selector=Mock(), device_registry=Mock()),
-        "homeassistant.helpers.event": SimpleNamespace(async_track_time_interval=Mock()),
+        "homeassistant.helpers.event": SimpleNamespace(async_track_time_interval=Mock(),
+            async_track_state_change_event=Mock(side_effect=lambda *args: Mock()),
+            async_call_later=Mock(side_effect=lambda *args: Mock())),
         "homeassistant.helpers.storage": SimpleNamespace(Store=Mock()),
         "homeassistant.helpers.dispatcher": SimpleNamespace(async_dispatcher_send=Mock()),
         "homeassistant.components": SimpleNamespace(mqtt=mqtt, websocket_api=ws, panel_custom=Mock(), persistent_notification=Mock()),
@@ -92,6 +94,102 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
 
     def send(self, retained=False, **payload):
         self.receive(SimpleNamespace(retain=retained, payload=json.dumps(payload)))
+
+    def configure_contact(self, sensor, target, minutes=5, entry_id="home"):
+        conn = Mock()
+        self.app.websocket_api.ws_door_contact(self.hass, conn, {
+            "id": 8, "entry_id": entry_id, "entity_id": sensor,
+            "target": target, "delay_minutes": minutes,
+        })
+        return conn
+
+    async def test_door_contact_reminds_once_per_uninterrupted_opening(self):
+        sensor = "binary_sensor.front"
+        target = "notify.mobile_app_phone"
+        current = {}
+        self.hass.states = SimpleNamespace(get=current.get)
+        self.hass.services = Mock(async_call=AsyncMock(), has_service=Mock(return_value=True))
+        events = self.app.door_contact
+        current[sensor] = SimpleNamespace(state="off", attributes={"device_class":"door"}, last_changed=0)
+        self.configure_contact(sensor, "").send_result.assert_called_once()
+        events.async_track_state_change_event.assert_not_called()
+        self.configure_contact(sensor, target, 2).send_result.assert_called_once()
+        subscribe = events.async_track_state_change_event.call_args.args
+        self.assertEqual(subscribe[1], sensor)
+        events.async_call_later.assert_not_called()
+
+        def transition(value, moment):
+            old = current.get(sensor)
+            new = SimpleNamespace(state=value, attributes={"device_class":"door"}, last_changed=moment) if value else None
+            if new:
+                current[sensor] = new
+            else:
+                current.pop(sensor, None)
+            subscribe[2](SimpleNamespace(data={"old_state": old, "new_state": new}))
+
+        for interrupted in ("off", "unknown", "unavailable", None):
+            transition("on", 1)
+            timeout = events.async_call_later.call_args.args[2]
+            transition(interrupted, 2)
+            await timeout(None)
+        self.hass.services.async_call.assert_not_awaited()
+        transition("on", 3)
+        transition("on", 3)  # Attribute-only update preserves the timer.
+        self.assertEqual(events.async_call_later.call_count, 5)
+        _, delay, timeout = events.async_call_later.call_args.args
+        self.assertEqual(delay, 120)
+        self.configure_contact(sensor, target, 2)  # Saving unchanged settings preserves the opening.
+        self.send(state="LOCK", lock_state="not_fully_locked")
+        status = self.app.websocket_api._status(self.hass, self.entry)
+        self.assertEqual(status["door_contact"], {"entity_id":sensor, "target":target, "delay_minutes":2})
+        self.assertIn("inte är helt låst", status["lock_summary"])
+        self.send(state="UNLOCK")
+        await timeout(None)
+        await timeout(None)
+        self.hass.services.async_call.assert_awaited_once_with("notify", "mobile_app_phone", {
+            "title": "Huvudentré är öppen", "message": "Huvudentré har stått öppen i 2 minuter. Nimly visar upplåst.",
+        }, blocking=True)
+        transition("off", 4)
+        transition("on", 5)
+        self.send(lock_state="locked")
+        await events.async_call_later.call_args.args[2](None)
+        self.assertEqual(self.hass.services.async_call.await_count, 2)
+        self.assertIn("Nimly visar låst", self.hass.services.async_call.await_args.args[2]["message"])
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_contact_settings_and_reload_cancel_obsolete_reminders(self):
+        api = self.app.websocket_api
+        events = self.app.door_contact
+        sensor, other = "binary_sensor.front", "binary_sensor.back"
+        target = "persistent_notification.create"
+        opened = SimpleNamespace(state="on", attributes={"device_class":"opening"}, last_changed=1)
+        states = {sensor:opened, other:opened, "binary_sensor.motion":SimpleNamespace(attributes={"device_class":"motion"})}
+        self.hass.states = SimpleNamespace(get=states.get)
+        self.hass.services = Mock(async_call=AsyncMock(), has_service=Mock(return_value=True))
+        self.configure_contact("binary_sensor.motion", "").send_error.assert_called_once()
+        self.configure_contact(sensor, "lock.unlock").send_error.assert_called_once()
+        self.configure_contact("", target).send_error.assert_called_once()
+        self.configure_contact(sensor, target, entry_id="missing").send_error.assert_called_once()
+        self.configure_contact(sensor, target).send_result.assert_called_once()
+        old = events.async_call_later.call_args.args[2]
+        self.configure_contact(other, target)
+        self.assertEqual(events.async_track_state_change_event.call_args.args[1], other)
+        unload = self.runtime["door_reminder"].stop
+        self.entry.async_on_unload.assert_any_call(unload)
+        before_restart = events.async_call_later.call_args.args[2]
+        unload()
+        await self.setup_entry()
+        after_restart = events.async_call_later.call_args.args[2]
+        self.assertIsNot(before_restart, after_restart)
+        await old(None)
+        await before_restart(None)
+        self.hass.services.async_call.assert_not_awaited()
+        states.pop(other)
+        self.configure_contact("", "").send_result.assert_called_once()
+        await after_restart(None)
+        self.hass.services.async_call.assert_not_awaited()
+        self.assertEqual(api._status(self.hass, self.entry)["door_contact"], {})
+        self.app.mqtt.async_publish.assert_not_awaited()
 
     async def test_programming_event_updates_pin_without_manual_confirmation(self):
         error = await self.app.submit(self.hass, self.entry, 12, "add", "4321", profile_id="b")
