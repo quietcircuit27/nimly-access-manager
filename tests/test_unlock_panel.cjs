@@ -36,7 +36,8 @@ function setup() {
     },
     callWS:async msg => {
       assert.equal(msg.type, 'nimly_access_manager/unlock_notifications');
-      preferences.set(msg.entry_id + '/' + msg.profile_id, msg.target);
+      assert.equal('entry_id' in msg, false);
+      preferences.set(msg.profile_id, msg.target);
     }
   };
   const save = async (profileId, target) => {
@@ -60,21 +61,22 @@ test('install once, change one recipient, disable independently and repair manag
   assert.equal(send.then[0].target.entity_id, 'notify.familjens_telefoner');
   assert.equal(send.else[0].action, '{{ trigger.event.data.notify_target }}');
   assert.match(send.then[0].data.message, /trigger\.event\.data\.lock_name/);
-  assert.equal(preferences.get('house/Anna'), 'notify.mobile_app_phone');
+  assert.equal(preferences.get('Anna'), 'notify.mobile_app_phone');
   panel.data = {...panel.data, entry_id:'back', lock_name:'Groventré'};
   panel._hass.services.notify.familjens_telefoner = {};
   await save('Anna', 'notify.familjens_telefoner');
   assert.equal(writes.length, 1);
+  assert.equal(preferences.get('Anna'), 'notify.familjens_telefoner');
   panel.data.entry_id = 'house';
   await save('Anna', '');
-  assert.deepEqual([...preferences], [['house/Anna',''],['house/Bo','persistent_notification.create'],['back/Anna','notify.familjens_telefoner']]);
+  assert.deepEqual([...preferences], [['Anna',''],['Bo','persistent_notification.create']]);
   panel._hass.fetchWithAuth = async () => ({ok:true, json:async () => ({...rule, actions:[]})});
   await save('Bo', 'notify.mobile_app_phone');
   assert.equal(writes.length, 2);
   assert.deepEqual(writes[1].actions, rule.actions);
 });
 
-test('saving the second door upgrades the existing front door rule in place, including its custom alias', async () => {
+test('saving the person upgrades the existing rule in place and shows inactive rules for their doors', async () => {
   const {panel, writes, save, installed} = setup();
   const id = 'nimly_access_unlock_house';
   const entity = {entity_id:'automation.nimly', state:'on', attributes:{id}};
@@ -92,8 +94,12 @@ test('saving the second door upgrades the existing front door rule in place, inc
   assert.equal(writes.length, 1);
   const backId = 'nimly_access_unlock_back';
   panel._hass.states['automation.back'] = {entity_id:'automation.back', state:'off', attributes:{id:backId}};
-  panel.dialog = {type:'notifications', profile:{name:'Anna'}, target:''};
+  const person = {id:'a', name:'Anna'};
+  panel.overview = {people:[person], doors:['house', 'back'].map(entry_id => ({entry_id, profiles:[person]}))};
+  panel.dialog = {type:'notifications', profile:person, target:''};
   assert.ok(panel.renderDialog().includes('/config/automation/edit/' + backId));
+  panel.overview.doors[1].profiles = [];
+  assert.ok(!panel.renderDialog().includes('/config/automation/edit/' + backId));
 });
 
 function originalRule(entryId, lockId) {
@@ -164,6 +170,31 @@ test('overview leaves foreign and edited rules alone and retries failed migratio
   assert.equal(installed.get('nimly_access_unlock_foreign').description, 'Min egen automation');
 });
 
+test('the previous shared automation keeps its ID and settings when its description changes', async () => {
+  const {panel, installed, writes, save, preferences} = setup();
+  const id = 'nimly_access_unlock';
+  await save('Anna', 'persistent_notification.create');
+  const previous = {...installed.get(id), alias:'Mina dörrar',
+    description:'Upplåsningar från alla dörrar. Mottagare väljs per person och dörr i Nimly Access Manager.',
+    conditions:[{condition:'time', after:'08:00:00'}]};
+  installed.set(id, previous);
+  panel._hass.states['automation.nimly'] = {entity_id:'automation.nimly', state:'on', attributes:{id}};
+  const callWS = panel._hass.callWS;
+  panel._hass.callWS = async () => ({doors:[panel.data]});
+  await Panel.prototype.refresh.call(panel);
+  const updated = installed.get(id);
+  assert.match(updated.description, /per person i Nimly Access Manager/);
+  assert.deepEqual(updated, {...previous, description:updated.description});
+  await Panel.prototype.refresh.call(panel);
+  assert.equal(writes.length, 2);
+  // An explicitly saved preference also recognizes a rule still carrying the old description.
+  installed.set(id, previous);
+  panel._hass.callWS = callWS;
+  await save('Anna', 'notify.mobile_app_phone');
+  assert.equal(preferences.get('Anna'), 'notify.mobile_app_phone');
+  assert.equal(installed.size, 1);
+});
+
 test('family recipient is selectable as a notify service or entity and shows as unavailable if removed', () => {
   const {panel} = setup();
   const family = 'notify.familjens_telefoner';
@@ -178,6 +209,40 @@ test('family recipient is selectable as a notify service or entity and shows as 
   panel._hass.states[family] = {entity_id:family, attributes:{}};
   assert.match(panel.renderDialog(), select);
   assert.doesNotMatch(panel.renderDialog(), /<option value="notify.send_message"/);
+});
+
+test('one notification control on the person works across doors and prompts for conflicting old recipients', async () => {
+  const {panel, preferences} = setup();
+  const phone = 'notify.mobile_app_phone';
+  const anna = {id:'a', name:'Anna', user_id:3, unlock_notify_target:phone};
+  const doors = ['front', 'back'].map(entry_id => ({...panel.data, entry_id, profiles:[{...anna, slot:3}]}));
+  panel.overview = {people:[anna], doors};
+  panel.expandedProfileId = anna.id;
+  const edit = {dataset:{notifications:anna.id}};
+  let select;
+  panel.shadowRoot = {
+    innerHTML:'',
+    querySelectorAll: selector => selector === '[data-notifications]' ? [edit] : [],
+    querySelector: selector => selector === '#notify-target' ? {addEventListener:(_event, fn) => { select = fn; }} : null
+  };
+  Panel.prototype.render.call(panel);
+  const html = panel.shadowRoot.innerHTML;
+  assert.equal((html.match(/data-notifications="a"/g) || []).length, 1);
+  assert.ok(html.indexOf('data-notifications="a"') < html.indexOf('<summary>Åtkomstinställningar'));
+  edit.onclick();
+  assert.equal(panel.dialog.target, phone);
+  assert.match(panel.renderDialog(), /alla dörrar som personen har eller får åtkomst till/);
+
+  delete anna.unlock_notify_target;
+  anna.legacy_unlock_notify_targets = {front:phone, back:'persistent_notification.create'};
+  edit.onclick();
+  assert.match(panel.renderDialog(), /data-save-notifications disabled/);
+  await panel.saveNotifications();
+  assert.equal(preferences.size, 0);
+  select({target:{value:''}});
+  assert.doesNotMatch(panel.renderDialog(), /data-save-notifications disabled/);
+  await panel.saveNotifications();
+  assert.equal(preferences.get('a'), '');
 });
 
 test('a failed install or foreign automation preserves existing preferences', async () => {
@@ -519,6 +584,7 @@ test('a person can exist alone and program the same ID on a newly added door', a
   Panel.prototype.render.call(panel);
   assert.match(panel.shadowRoot.innerHTML, /Användar-ID 003/);
   assert.match(panel.shadowRoot.innerHTML, /Ingen aktiv access/);
+  assert.match(panel.shadowRoot.innerHTML, /data-notifications="a"/);
   panel.openEditor('a');
   assert.doesNotMatch(panel.renderDialog(), /data-profile-door|checkbox/);
   panel.overview.doors = [front, back];

@@ -38,6 +38,26 @@ def _include_legacy_tags(rows, entries):
     return updated
 
 
+def _include_unlock_recipients(rows, entries):
+    """Keep distinct old routes until the person has a single chosen recipient."""
+    by_person = {}
+    for entry in entries:
+        for ref in entry.options.get("profiles", entry.options.get("door_access", [])):
+            if target := ref.get("unlock_notify_target"):
+                by_person.setdefault(ref["id"], {})[entry.entry_id] = target
+    updated = dict(rows)
+    for pid, routes in by_person.items():
+        person = rows.get(pid)
+        if not person or "unlock_notify_target" in person or "legacy_unlock_notify_targets" in person:
+            continue
+        targets = set(routes.values())
+        if len(targets) == 1:
+            updated[pid] = {**person, "unlock_notify_target": targets.pop()}
+        else:
+            updated[pid] = {**person, "legacy_unlock_notify_targets": routes}
+    return updated
+
+
 async def setup_people(hass, store):
     """Save identities first so an interrupted migration can safely resume."""
     rows = (await store.async_load() or {}).copy()
@@ -66,16 +86,21 @@ async def setup_people(hass, store):
         taken.add(slot)
         unavailable.add(slot)
     migrated = _include_legacy_tags(rows, entries)
+    migrated = _include_unlock_recipients(migrated, entries)
     if legacy or migrated != rows:
         rows = migrated
         await store.async_save(rows)
     for entry in entries:
-        if "profiles" not in entry.options:
-            continue
         options = dict(entry.options)
-        options["door_access"] = [{k: p[k] for k in ("id", "slot", "unlock_notify_target") if k in p}
-                                  for p in options.pop("profiles")]
-        hass.config_entries.async_update_entry(entry, options=options)
+        if "profiles" in options:
+            options["door_access"] = [{"id": p["id"], "slot": p["slot"]} for p in options.pop("profiles")]
+        elif "door_access" in options:
+            options["door_access"] = [
+                {k: v for k, v in ref.items() if k != "unlock_notify_target"} if ref["id"] in rows else ref
+                for ref in options["door_access"]
+            ]
+        if options != entry.options:
+            hass.config_entries.async_update_entry(entry, options=options)
     hass.data[DIRECTORY] = {"people": rows, "store": store, "lock": asyncio.Lock(), "reserving": set(), "removing": set()}
 
 
@@ -102,6 +127,8 @@ async def save_person(hass, fields, profile_id=None):
                 raise PersonError("no_free_slots", "Alla användar-ID:n i kategorin är reserverade.")
         pid = profile_id or uuid4().hex
         person = {**(old or {}), **fields, "id": pid, "user_id": user_id}
+        if "unlock_notify_target" in fields:
+            person.pop("legacy_unlock_notify_targets", None)
         updated = {**rows, pid: person}
         state["reserving"].add(user_id)
         try:
@@ -187,7 +214,10 @@ def door_profiles(hass, entry):
     for ref in entry.options.get("door_access", []):
         person = directory.get(ref["id"])
         if person:
+            previous_targets = person.get("legacy_unlock_notify_targets", {})
+            target = person.get("unlock_notify_target", previous_targets.get(entry.entry_id, ""))
             profiles.append({**person, **ref, "slot": ref["slot"] or person["user_id"],
+                             "unlock_notify_target": target,
                              "pin_assigned": ref["slot"] is not None})
     return profiles
 

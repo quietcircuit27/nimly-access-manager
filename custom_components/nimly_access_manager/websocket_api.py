@@ -258,7 +258,6 @@ def ws_door_contact(hass, connection, msg):
     connection.send_result(msg["id"])
 
 
-@callback
 @websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Optional("entry_id"): str,
@@ -266,21 +265,17 @@ def ws_door_contact(hass, connection, msg):
     vol.Required("profile_id"): str,
     vol.Required("target"): str,
 })
-def ws_unlock_notifications(hass, connection, msg):
-    entry = _entry(hass, msg)
-    profiles = entry.options.get("door_access", []) if entry else []
-    profile = next((p for p in profiles if p["id"] == msg["profile_id"]), None)
-    if profile is None:
-        connection.send_error(msg["id"], "not_found", "Användaren finns inte längre.")
-        return
+@websocket_api.async_response
+async def ws_unlock_notifications(hass, connection, msg):
     target = msg["target"]
     if target and not notification_service(hass, target):
         connection.send_error(msg["id"], "invalid_target", "Notismottagaren är inte tillgänglig i Home Assistant.")
         return
-    updated = {**profile, "unlock_notify_target": target}
-    hass.config_entries.async_update_entry(entry, options={**entry.options, "door_access": [
-        updated if p["id"] == profile["id"] else p for p in profiles
-    ]})
+    try:
+        await save_person(hass, {"unlock_notify_target": target}, msg["profile_id"])
+    except PersonError as exc:
+        connection.send_error(msg["id"], exc.code, str(exc))
+        return
     connection.send_result(msg["id"])
 
 

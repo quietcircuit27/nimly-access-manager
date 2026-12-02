@@ -105,6 +105,13 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         })
         return conn
 
+    async def set_recipient(self, profile_id, target, **fields):
+        conn = Mock()
+        await self.app.websocket_api.ws_unlock_notifications(self.hass, conn, {
+            "id": 8, "profile_id": profile_id, "target": target, **fields,
+        })
+        return conn
+
     async def test_overview_resolves_each_mqtt_device_by_ieee(self):
         garage = SimpleNamespace(entry_id="garage", domain=self.app.DOMAIN, options={}, data={
             "ieee_address": "0x00000000000000BB", "friendly_name": "Garage", "base_topic": "second_bridge"})
@@ -257,40 +264,39 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             self.hass.services.async_call.reset_mock()
             self.configure_contact(sensor, "").send_result.assert_called_once()
 
-    async def test_family_unlock_recipient_is_scoped_to_the_reporting_door(self):
+    async def test_persons_family_recipient_applies_on_existing_and_new_doors(self):
         family = "notify.familjens_telefoner"
-        back = {**self.front, "friendly_name": "Groventré", "ieee_address": "0x00000000000000bb"}
-        entry = SimpleNamespace(domain=self.app.DOMAIN, entry_id="back", data=back, async_on_unload=Mock(),
-                                options={"door_access": [{"id": "a", "slot": 11}], "managed_slots": {"11": "a"}})
-        self.entries.append(entry)
-        await self.app.async_setup_entry(self.hass, entry)
-        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, back])))
-        await asyncio.sleep(0)
         services = set()
         states = {}
         self.hass.states = SimpleNamespace(get=states.get)
         self.hass.services = SimpleNamespace(has_service=lambda d, s: (d, s) in services)
-        def save(target):
-            conn = Mock()
-            self.app.websocket_api.ws_unlock_notifications(self.hass, conn, {
-                "id": 8, "entry_id": "back", "profile_id": "a", "target": target,
-            })
-            return conn
-        save(family).send_error.assert_called_once()
+        (await self.set_recipient("a", family)).send_error.assert_called_once()
         services.add(("notify", "familjens_telefoner"))
-        save(family).send_result.assert_called_once()
+        (await self.set_recipient("a", family)).send_result.assert_called_once()
         services.clear()
         services.add(("notify", "send_message"))
         states[family] = SimpleNamespace(state="unknown")
-        save(family).send_result.assert_called_once()
-        save("notify.send_message").send_error.assert_called_once()
-        unlock = dict(action="unlock", action_source_name="keypad", action_user=11)
-        self.send(**unlock)
-        self.subscription("Groventré")(SimpleNamespace(retain=False, payload=json.dumps(unlock)))
-        events = [call.args[1] for call in self.hass.bus.async_fire.call_args_list]
-        self.assertEqual([(e["lock_name"], e["profile_name"], e.get("notify_target")) for e in events], [
-            ("Huvudentré", "Anna", "notify.mobile_app_test"), ("Groventré", "Anna", family),
-        ])
+        (await self.set_recipient("a", family)).send_result.assert_called_once()
+        (await self.set_recipient("a", "notify.send_message")).send_error.assert_called_once()
+        (await self.set_recipient("missing", family)).send_error.assert_called_once()
+        back = {**self.front, "friendly_name": "Groventré", "ieee_address": "0x00000000000000bb"}
+        entry = SimpleNamespace(domain=self.app.DOMAIN, entry_id="back", data=back, async_on_unload=Mock(),
+                                options={"door_access": [{"id": "a", "slot": 12}], "managed_slots": {"12": "a"}})
+        self.entries.append(entry)
+        await self.app.async_setup_entry(self.hass, entry)
+        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, back])))
+        await asyncio.sleep(0)
+        for action in ("unlock", "lock", "unlock"):
+            message = {"action": action, "action_source_name": "keypad"}
+            self.send(**message, action_user=11)
+            self.subscription("Groventré")(SimpleNamespace(retain=False, payload=json.dumps({**message, "action_user": 12})))
+            if action == "lock":
+                # Cached panels may still include a door ID when saving the person's preference.
+                (await self.set_recipient("a", "", entry_id="back")).send_result.assert_called_once()
+        unlocks = [c.args[1] for c in self.hass.bus.async_fire.call_args_list if c.args[1]["action"] == "unlock"]
+        self.assertEqual([(e["lock_name"], e["profile_name"], e.get("notify_target")) for e in unlocks], [
+            ("Huvudentré", "Anna", family), ("Groventré", "Anna", family),
+            ("Huvudentré", "Anna", None), ("Groventré", "Anna", None)])
 
     async def test_contact_settings_and_reload_cancel_obsolete_reminders(self):
         api = self.app.websocket_api
@@ -456,7 +462,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         await api.ws_profile_save(self.hass, conn, edit)
         self.assertEqual(conn.send_result.call_args.args[1], {"profile_id": "a", "user_id": 11})
         self.assertNotIn("door_access", garage.options)
-        self.assertEqual(self.entry.options["door_access"][0], {"id":"a", "slot":11, "unlock_notify_target":"notify.mobile_app_test"})
+        self.assertEqual(self.entry.options["door_access"][0], {"id":"a", "slot":11})
         self.assertEqual(api._status(self.hass, self.entry)["profiles"][0]["name"], "Anna A")
         self.app.mqtt.async_publish.assert_not_awaited()
         api.ws_status(self.hass, conn, {"id": 2, "overview": True})
@@ -481,6 +487,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         receive(SimpleNamespace(retain=False, payload='{"action":"lock","action_source_name":"self"}'))
         receive(SimpleNamespace(retain=False, payload='{"action":"unlock","action_user":11,"action_source_name":"keypad"}'))
         self.assertEqual(api._status(self.hass, garage)["unlock_history"][0]["profile_name"], "Anna A")
+        self.assertEqual(self.hass.bus.async_fire.call_args.args[1]["notify_target"], "notify.mobile_app_test")
         self.assertEqual(api._status(self.hass, self.entry)["unlock_history"], [])
         enroll = {"id": 4, "entry_id": "garage", "profile_id": "a", "label": "Bricka"}
         await api.ws_enroll(self.hass, conn, {**enroll, "method": "rfid"})
@@ -503,8 +510,12 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         a, b = [c.send_result.call_args.args[1] for c in (first, second)]
         self.assertEqual({a["user_id"], b["user_id"]}, {3, 4})
         self.assertNotEqual(a["profile_id"], b["profile_id"])
+        self.hass.services = Mock(has_service=Mock(return_value=True))
+        (await self.set_recipient(a["profile_id"], "persistent_notification.create")).send_result.assert_called_once()
         await self.app.setup_people(self.hass, self.person_store)
         self.assertEqual(api.people(self.hass)[a["profile_id"]]["user_id"], a["user_id"])
+        self.assertEqual(api.people(self.hass)[a["profile_id"]]["unlock_notify_target"], "persistent_notification.create")
+        self.assertNotIn("unlock_notify_target", api.people(self.hass)[b["profile_id"]])
         await api.ws_person_remove(self.hass, first, {"id":2, "profile_id":a["profile_id"], "confirm":True})
         self.assertNotIn(a["profile_id"], api.people(self.hass))
         self.assertIn(b["profile_id"], api.people(self.hass))
@@ -627,6 +638,37 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             api.credential_target(self.hass, other, "b", allow_new=True)
         self.app.mqtt.async_publish.assert_not_awaited()
 
+    async def test_conflicting_door_recipients_survive_migration_until_a_common_choice(self):
+        api = self.app.websocket_api
+        phone = "notify.mobile_app_work"
+        family = "notify.familjens_telefoner"
+        self.entry.options["door_access"][1]["unlock_notify_target"] = phone
+        back = SimpleNamespace(entry_id="back", data={}, options={"profiles": [
+            {"id": "b", "slot": 46, "name": "Bo", "unlock_notify_target": family},
+            {"id": "c", "slot": 47, "name": "Bo", "unlock_notify_target": family},
+        ]})
+        self.entries.append(back)
+        await self.app.setup_people(self.hass, self.person_store)
+        self.assertEqual(self.entry.options["door_access"][1], {"id": "b", "slot": 12})
+        self.assertEqual(back.options["door_access"], [{"id": "b", "slot": 46}, {"id": "c", "slot": 47}])
+        await self.app.setup_people(self.hass, self.person_store)
+        def target(entry):
+            return next(p["unlock_notify_target"] for p in api.door_profiles(self.hass, entry) if p["id"] == "b")
+        self.assertEqual([target(entry) for entry in self.entries], [phone, family])
+        self.assertEqual(api.people(self.hass)["b"]["legacy_unlock_notify_targets"], {"home": phone, "back": family})
+        self.assertEqual(api.people(self.hass)["c"]["unlock_notify_target"], family)
+
+        self.hass.services = Mock(has_service=Mock(return_value=True))
+        (await self.set_recipient("b", phone)).send_result.assert_called_once()
+        self.assertEqual([target(entry) for entry in self.entries], [phone, phone])
+        self.assertNotIn("legacy_unlock_notify_targets", api.people(self.hass)["b"])
+        (await self.set_recipient("b", "")).send_result.assert_called_once()
+        # A stale door record left by an interrupted upgrade cannot re-enable notifications.
+        back.options["door_access"][0]["unlock_notify_target"] = family
+        await self.app.setup_people(self.hass, self.person_store)
+        self.assertEqual([target(entry) for entry in self.entries], ["", ""])
+        self.assertEqual(api.people(self.hass)["c"]["unlock_notify_target"], family)
+
     async def test_tag_on_new_door_does_not_claim_or_clear_a_pin(self):
         api = self.app.websocket_api
         self.entry.options["door_access"] = [ref for ref in self.entry.options["door_access"] if ref["id"] != "b"]
@@ -649,7 +691,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.app.mqtt.async_publish.assert_not_awaited()
 
     async def test_failed_migration_leaves_legacy_profiles_for_retry(self):
-        legacy = {"id":"d", "slot":15, "name":"Hilda"}
+        legacy = {"id":"d", "slot":15, "name":"Hilda", "unlock_notify_target":"notify.mobile_app_phone"}
         entry = SimpleNamespace(entry_id="new", data={}, options={"profiles":[legacy]})
         self.entries.append(entry)
         store = Mock(async_load=AsyncMock(return_value=self.person_store.async_load.return_value),
@@ -660,6 +702,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         await self.app.setup_people(self.hass, self.person_store)
         self.assertEqual(entry.options, {"door_access":[{"id":"d", "slot":15}]})
         self.assertEqual(self.app.websocket_api.people(self.hass)["d"]["user_id"], 15)
+        self.assertEqual(self.app.websocket_api.people(self.hass)["d"]["unlock_notify_target"], "notify.mobile_app_phone")
 
     async def test_last_door_removal_preserves_identity_and_id_reservation(self):
         api = self.app.websocket_api
@@ -742,7 +785,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["profile_name"], "Anna")
         self.assertTrue(first["at"].endswith("+00:00"))
         self.app.websocket_api.people(self.hass)["a"]["name"] = "Nytt namn"
-        self.entry.options["door_access"][0]["unlock_notify_target"] = ""
+        self.app.websocket_api.people(self.hass)["a"]["unlock_notify_target"] = ""
         self.send(action="lock", action_source_name="keypad", action_user=11)
         self.assertEqual(len(self.runtime["unlock_history"]), 1)
         self.send(**unlock)

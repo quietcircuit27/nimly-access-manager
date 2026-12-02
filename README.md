@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b11**
+Current packaged version: **1.0.0b12**
 
 ## Adding locks
 
@@ -108,17 +108,23 @@ Older unidentified PIN rows may show today's mapping underneath the original
 result. Only a confirmed PIN owner triggers a personal notification. RFID and
 fingerprint unlocks use their own credential slots on the reporting door.
 
-Open a profile, find the door under **Åtkomstinställningar**, and select **Ändra notis**.
+Open a person's profile and select **Ändra notis** beside **Notis vid upplåsning**.
 Choose a Home Assistant notification, a Companion App phone, or **Familjens telefoner**
 if Home Assistant provides the `notify.familjens_telefoner` service or notify entity.
-The same group is available for open-door reminders under the gear on each door.
+The recipient receives identified unlocks from every door the person has access to,
+including doors added later. Select **Avstängd** to turn off that person's unlock notifications.
+You can also select **Familjens telefoner** for open-door reminders under the gear on each door.
+
+On upgrade, a person with one existing recipient keeps it across all their doors.
+If a person had different recipients on different doors, the profile shows
+**Olika mottagare per dörr**. Those doors keep using their previous recipients
+until you save a common choice for the person.
 
 Saving a recipient installs or updates **Nimly Access – notis vid upplåsning**.
 After upgrading, open **Nimly Access** once. The panel updates the original
 door-specific automations in place, keeping their aliases and saved recipients.
 The rule listens for unlocks across doors and uses the door name and recipient from
-the identified unlock event. Choose a recipient for each person and door you want
-to hear about. **Avstängd** turns off notifications for that person on that door.
+the identified unlock event.
 If the automation is disabled in Home Assistant, enable it under **Inställningar →
 Automationer och scener**. Notification delivery requires Home Assistant to
 receive the unlock while the automation and chosen destination are available.
