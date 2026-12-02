@@ -27,7 +27,7 @@ def load_integration():
         "history_test": integration,
         "voluptuous": Mock(),
         "homeassistant": SimpleNamespace(config_entries=config_entries),
-        "homeassistant.helpers": SimpleNamespace(selector=Mock(), device_registry=Mock()),
+        "homeassistant.helpers": SimpleNamespace(selector=Mock(), device_registry=Mock(), entity_registry=Mock()),
         "homeassistant.helpers.event": SimpleNamespace(async_track_time_interval=Mock(),
             async_track_state_change_event=Mock(side_effect=lambda *args: Mock()),
             async_call_later=Mock(side_effect=lambda *args: Mock())),
@@ -48,6 +48,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.app = load_integration()
         self.app.devices.dr.async_get.return_value = SimpleNamespace(async_get_device=Mock(return_value=None))
+        self.app.devices.er.async_get.return_value.async_get_entity_id.return_value = None
         self.store = Mock(async_load=AsyncMock(return_value=[]), async_save=AsyncMock())
         self.app.Store.return_value = self.store
         self.entry = SimpleNamespace(data={}, domain=self.app.DOMAIN, entry_id="home", async_on_unload=Mock(), options={
@@ -96,11 +97,11 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
     def send(self, retained=False, **payload):
         self.receive(SimpleNamespace(retain=retained, payload=json.dumps(payload)))
 
-    def configure_contact(self, sensor, target, minutes=5, entry_id="home"):
+    def configure_contact(self, sensor, target, minutes=5, entry_id="home", **fields):
         conn = Mock()
         self.app.websocket_api.ws_door_contact(self.hass, conn, {
             "id": 8, "entry_id": entry_id, "entity_id": sensor,
-            "target": target, "delay_minutes": minutes,
+            "target": target, "delay_minutes": minutes, **fields,
         })
         return conn
 
@@ -137,6 +138,45 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         del self.entry.data["ieee_address"]
         self.assertIsNone(self.app.devices.mqtt_device_id(self.hass, self.entry))
         registry.async_get_device.assert_called_once()
+
+    async def test_device_link_follows_registered_lock_on_its_bridge_after_rename(self):
+        garage = SimpleNamespace(options={}, data={"ieee_address": "0x00000000000000BB", "base_topic": "second_bridge"})
+        registered = {
+            ("lock", "mqtt", "0x00000000000000aa_lock_zigbee2mqtt"): "lock.renamed_front",
+            ("lock", "mqtt", "0x00000000000000bb_lock_second_bridge"): "lock.back",
+            ("lock", "mqtt", "0x00000000000000bb_lock_zigbee2mqtt"): "lock.old_back",
+        }
+        registry = self.app.devices.er.async_get.return_value
+        registry.async_get_entity_id.side_effect = lambda *key: registered.get(key)
+        registry.async_get.side_effect = {entity_id: SimpleNamespace(device_id="device-" + entity_id)
+                                          for entity_id in registered.values()}.get
+        for door, entity in [(self.entry, "lock.renamed_front"), (garage, "lock.back")]:
+            self.assertEqual(self.app.devices.mqtt_device_id(self.hass, door), "device-" + entity)
+        self.app.devices.dr.async_get.return_value.async_get_device.assert_not_called()
+
+    async def test_device_link_override_accepts_only_registered_mqtt_locks_and_can_be_cleared(self):
+        del self.entry.data["ieee_address"]
+        rows = [SimpleNamespace(device_id=device, platform=platform, entity_id=entity_id)
+                for device, platform, entity_id in [("front", "mqtt", "lock.renamed"),
+                                                    ("contact", "mqtt", "binary_sensor.front"),
+                                                    ("other", "zha", "lock.other")]]
+        self.app.devices.er.async_entries_for_device.side_effect = (
+            lambda reg, device, **kw: [row for row in rows if row.device_id == device])
+        self.runtime["door_reminder"].configure = Mock()
+        for invalid in ("contact", "other", "missing"):
+            self.configure_contact("", "", mqtt_link_device_id=invalid).send_error.assert_called_once()
+            self.assertNotIn("mqtt_link_device_id", self.entry.options)
+        self.configure_contact("", "", mqtt_link_device_id="front").send_result.assert_called_once()
+        self.configure_contact("", "").send_result.assert_called_once()  # An older panel can still save the contact.
+        conn = Mock()
+        self.app.websocket_api.ws_status(self.hass, conn, {"id": 1, "overview": True})
+        door = conn.send_result.call_args.args[1]["doors"][0]
+        self.assertEqual((door["mqtt_link_device_id"], door["mqtt_device_id"]), ("front", "front"))
+        rows.clear()
+        self.assertIsNone(self.app.devices.mqtt_device_id(self.hass, self.entry))
+        self.configure_contact("", "", mqtt_link_device_id="").send_result.assert_called_once()
+        self.assertNotIn("mqtt_link_device_id", self.entry.options)
+        self.runtime["door_reminder"].configure.assert_not_called()
 
     async def test_door_contact_reminds_once_per_uninterrupted_opening(self):
         sensor = "binary_sensor.front"

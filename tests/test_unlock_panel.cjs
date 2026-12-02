@@ -5,8 +5,10 @@ const {resolve} = require('node:path');
 const vm = require('node:vm');
 
 let Panel;
+const panelWindow = {};
 vm.runInNewContext(readFileSync(resolve(__dirname, '../custom_components/nimly_access_manager/frontend/panel.js'), 'utf8'), {
   HTMLElement:class { attachShadow() {} },
+  window:panelWindow, CustomEvent:class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
   customElements:{get() {}, define(_name, component) { Panel = component; }}
 });
 
@@ -92,6 +94,74 @@ test('saving the second door upgrades the existing front door rule in place, inc
   panel._hass.states['automation.back'] = {entity_id:'automation.back', state:'off', attributes:{id:backId}};
   panel.dialog = {type:'notifications', profile:{name:'Anna'}, target:''};
   assert.ok(panel.renderDialog().includes('/config/automation/edit/' + backId));
+});
+
+function originalRule(entryId, lockId) {
+  return {
+    alias:'Entrénotiser', description:`Personer och notismottagare väljs i Nimly Access Manager (${entryId}).`,
+    triggers:[{trigger:'event', event_type:'nimly_access_event', event_data:{entry_id:entryId, lock_id:lockId, action:'unlock'}}],
+    conditions:[{condition:'template', value_template:"{{ 'profile_id' in trigger.event.data and (trigger.event.data.get('notify_target') == 'persistent_notification.create' or trigger.event.data.get('notify_target', '') | regex_match('^notify[.]mobile_app_[a-z0-9_]+$')) }}"}],
+    actions:[{action:'{{ trigger.event.data.notify_target }}', data:{title:'{{ trigger.event.data.lock_name }} upplåst',
+      message:"{{ trigger.event.data.profile_name }} låste upp {{ trigger.event.data.lock_name }} {{ as_local(as_datetime(trigger.event.data.at)).strftime('%Y-%m-%d %H:%M:%S') }}."}}],
+    mode:'queued', max:100
+  };
+}
+
+test('opening the overview upgrades every original door rule in place without saving a recipient', async () => {
+  const {panel, installed, writes, preferences} = setup();
+  const front = '01M6Q0D7722W5YTYFSHENF8PX7';
+  const back = 'back';
+  const makeId = entry => 'nimly_access_unlock_' + entry;
+  const states = panel._hass.states;
+  for (const [door, lock] of [[front, 'huvudentre'], [back, '0x00000000000000bb']]) {
+    const entity_id = 'automation.' + lock;
+    states[entity_id] = {entity_id, state:door === front ? 'on' : 'off', attributes:{id:makeId(door)}};
+    installed.set(makeId(door), {...originalRule(door, lock), trace:{stored_traces:8}});
+  }
+  panel._hass.callWS = async msg => {
+    assert.equal(msg.type, 'nimly_access_manager/status');
+    return {doors:[front, back].map(entry_id => ({entry_id}))};
+  };
+  await Panel.prototype.refresh.call(panel);
+  assert.equal(panel.error, '');
+  assert.equal(writes.length, 2);
+  assert.equal(installed.size, 2);
+  for (const rule of installed.values()) {
+    assert.deepEqual(rule.triggers[0].event_data, {action:'unlock'});
+    assert.match(rule.conditions[0].value_template, /notify\.familjens_telefoner/);
+    assert.equal(rule.alias, 'Entrénotiser');
+    assert.deepEqual(rule.trace, {stored_traces:8});
+  }
+  assert.equal(preferences.size, 0);
+  await Panel.prototype.refresh.call(panel);
+  assert.equal(writes.length, 2);
+});
+
+test('overview leaves foreign and edited rules alone and retries failed migrations', async () => {
+  const {panel, installed, writes} = setup();
+  panel._hass.callWS = async () => ({doors:[panel.data]});
+  await Panel.prototype.refresh.call(panel);
+  assert.equal(writes.length, 0);
+  for (const owner of ['foreign', 'edited', 'house']) {
+    const id = 'nimly_access_unlock_' + owner;
+    const rule = originalRule(owner, 'huvudentre');
+    if (owner === 'edited') rule.conditions.push({condition:'time', after:'08:00:00'});
+    if (owner === 'foreign') rule.description = 'Min egen automation';
+    const entity_id = 'automation.' + owner;
+    panel._hass.states[entity_id] = {entity_id, state:'on', attributes:{id}};
+    installed.set(id, rule);
+  }
+  const post = panel._hass.callApi;
+  panel._hass.callApi = async () => { throw new Error('Temporary error'); };
+  await Panel.prototype.refresh.call(panel);
+  assert.match(panel.error, /automation.house/);
+  assert.equal(panel.doors.length, 1);
+  panel._hass.callApi = post;
+  await Panel.prototype.refresh.call(panel);
+  assert.equal(panel.error, '');
+  assert.equal(writes.length, 1);
+  assert.equal(installed.get('nimly_access_unlock_edited').conditions.length, 2);
+  assert.equal(installed.get('nimly_access_unlock_foreign').description, 'Min egen automation');
 });
 
 test('family recipient is selectable as a notify service or entity and shows as unavailable if removed', () => {
@@ -208,17 +278,39 @@ test('each door links to its own MQTT device and has a separate settings button'
   assert.match(garage, /<button [^>]*data-edit-contact="garage"/);
 });
 
+test('ordinary door clicks route inside Home Assistant, while modified clicks use the link', () => {
+  const {panel} = setup();
+  const links = ['front', 'back'].map(id => ({pathname:'/config/devices/device/' + id}));
+  const paths = [], events = [];
+  Object.assign(panelWindow, {
+    location:{pathname:'/nimly-access', search:'', hash:''},
+    history:{pushState:(_state, _title, path) => paths.push(path)},
+    dispatchEvent:event => events.push(event.type)
+  });
+  panel.shadowRoot = {querySelectorAll:s => s === 'a.door-main' ? links : [], querySelector:() => null};
+  panel.bindEvents();
+  for (const link of links) link.onclick({button:0, preventDefault() {}});
+  links[1].onclick({button:0, metaKey:true, preventDefault:assert.fail});
+  assert.deepEqual(paths, links.map(link => link.pathname));
+  assert.deepEqual(events, ['location-changed', 'location-changed']);
+});
+
 test('selecting a sensor, enabling a reminder and disconnecting use the chosen door', () => {
   const {panel} = setup();
   const id = 'binary_sensor.back';
   panel.overview = {doors:[panel.data, {...panel.data, entry_id:'back', lock_name:'Groventré'}]};
+  panel._hass.entities = {
+    'lock.back':{entity_id:'lock.back', platform:'mqtt', device_id:'mqtt-back'},
+    'lock.other':{entity_id:'lock.other', platform:'zha', device_id:'zha-other'},
+    [id]:{entity_id:id, platform:'mqtt', device_id:'sensor-back'},
+  };
   panel._hass.states = {
     [id]:{entity_id:id, attributes:{device_class:'window', friendly_name:'<Dörrkontakt>'}},
     'binary_sensor.motion':{entity_id:'binary_sensor.motion', attributes:{device_class:'motion'}}
   };
   const edit = {dataset:{editContact:'back'}};
   const handlers = {};
-  const controls = ['#door-contact','#door-target','#door-delay','[data-contact-form]'];
+  const controls = ['#door-mqtt-device','#door-contact','#door-target','#door-delay','[data-contact-form]'];
   panel.shadowRoot = {
     querySelectorAll: selector => selector === '[data-edit-contact]' ? [edit] : [],
     querySelector: selector => controls.includes(selector)
@@ -228,7 +320,11 @@ test('selecting a sensor, enabling a reminder and disconnecting use the chosen d
   panel.run = msg => { command = {...msg}; };
   panel.bindEvents();
   edit.onclick();
-  assert.match(panel.renderDialog(), /Dörrsensor för Groventré/);
+  assert.match(panel.renderDialog(), /Dörrinställningar för Groventré/);
+  assert.match(panel.renderDialog(), /Automatiskt/);
+  assert.doesNotMatch(panel.renderDialog(), /zha-other|sensor-back/);
+  handlers['#door-mqtt-device']({target:{value:'mqtt-back'}});
+  assert.match(panel.renderDialog(), /value="mqtt-back" selected>lock.back/);
   assert.match(panel.renderDialog(), /&lt;Dörrkontakt&gt;/);
   assert.doesNotMatch(panel.renderDialog(), /binary_sensor.motion|id="door-target"/);
   handlers['#door-contact']({target:{value:id}});
@@ -238,7 +334,7 @@ test('selecting a sensor, enabling a reminder and disconnecting use the chosen d
   handlers['#door-delay']({target:{value:'8'}});
   handlers['[data-contact-form]']({preventDefault() {}});
   assert.deepEqual(command, {type:'nimly_access_manager/door_contact', entry_id:'back', entity_id:id,
-    target:'notify.mobile_app_phone', delay_minutes:8});
+    mqtt_link_device_id:'mqtt-back', target:'notify.mobile_app_phone', delay_minutes:8});
   delete panel._hass.states[id];
   assert.match(panel.renderDialog(), /binary_sensor.back \(otillgänglig\)/);
   handlers['#door-contact']({target:{value:''}});

@@ -8,6 +8,7 @@ import re
 from homeassistant.components import mqtt
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DEFAULT_BASE_TOPIC, DOMAIN, SIGNAL_UPDATE
@@ -26,12 +27,27 @@ def lock_id(entry):
     return "huvudentre" if entry.data.get("legacy") or not entry.data.get("ieee_address") else entry.data["ieee_address"]
 
 
+def is_mqtt_lock_device(hass, device_id):
+    return any(entity.platform == "mqtt" and entity.entity_id.startswith("lock.") and entity.device_id == device_id
+               for entity in er.async_entries_for_device(er.async_get(hass), device_id, include_disabled_entities=True))
+
+
 def mqtt_device_id(hass, entry):
-    """Resolve the lock's Zigbee2MQTT discovery identifier to its HA device page."""
+    """Resolve the device page for this door independently of lock commands."""
+    override = entry.options.get("mqtt_link_device_id")
+    if override and is_mqtt_lock_device(hass, override):
+        return override
     ieee = entry.data.get("ieee_address")
     if not ieee:
         return None
-    identifier = ("mqtt", f"zigbee2mqtt_{ieee.lower()}")
+    ieee = ieee.lower()
+    entities = er.async_get(hass)
+    entity_id = entities.async_get_entity_id("lock", "mqtt", f"{ieee}_lock_{base_topic(entry)}")
+    if entity_id and (entity := entities.async_get(entity_id)) and entity.device_id:
+        return entity.device_id
+
+    # Discovery may publish an endpoint-specific lock or override its unique ID.
+    identifier = ("mqtt", f"zigbee2mqtt_{ieee}")
     registry = dr.async_get(hass)
     if hasattr(registry, "async_get_device_by_identifier"):
         matches = [device for broker in hass.config_entries.async_entries("mqtt")

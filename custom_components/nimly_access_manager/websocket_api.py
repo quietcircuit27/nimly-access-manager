@@ -8,7 +8,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
-from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id, mqtt_device_id
+from .devices import supports_pin, configured_lock, base_topic, discovery_status, lock_name, lock_id, mqtt_device_id, is_mqtt_lock_device
 from .door_contact import lock_summary
 from .notifications import notification_service
 from .events import HISTORY_LIMIT, history_for_display
@@ -61,6 +61,7 @@ def _status(hass, entry):
         "lock_name": lock_name(entry) if not entry.data.get("discovery_only") else "",
         "lock_id": lock_id(entry) if not entry.data.get("discovery_only") else None,
         "mqtt_device_id": mqtt_device_id(hass, entry),
+        "mqtt_link_device_id": entry.options.get("mqtt_link_device_id"),
         "discovery_only": bool(entry.data.get("discovery_only")),
         "present": entry.data.get("ieee_address") in (runtime or {}).get("inventory", {}),
         **discovery_status(hass, entry),
@@ -214,6 +215,7 @@ async def ws_person_remove(hass, connection, msg):
     vol.Required("type"): "nimly_access_manager/door_contact",
     vol.Required("entry_id"): str,
     vol.Required("entity_id"): str,
+    vol.Optional("mqtt_link_device_id"): str,
     vol.Required("target"): str,
     vol.Required("delay_minutes"): vol.All(int, vol.Range(min=1, max=1440)),
 })
@@ -235,13 +237,23 @@ def ws_door_contact(hass, connection, msg):
         connection.send_error(msg["id"], "invalid_target", "Välj en dörrkontakt och en tillgänglig notismottagare.")
         return
     config = {"entity_id": entity_id, "target": target, "delay_minutes": msg["delay_minutes"]} if entity_id else {}
-    if old != config:
-        options = dict(entry.options)
-        if config:
-            options["door_contact"] = config
+    options = dict(entry.options)
+    if "mqtt_link_device_id" in msg and msg["mqtt_link_device_id"] != options.get("mqtt_link_device_id", ""):
+        device_id = msg["mqtt_link_device_id"]
+        if device_id and not is_mqtt_lock_device(hass, device_id):
+            connection.send_error(msg["id"], "invalid_device", "Välj en MQTT-enhet med ett registrerat lås.")
+            return
+        if device_id:
+            options["mqtt_link_device_id"] = device_id
         else:
-            options.pop("door_contact", None)
+            options.pop("mqtt_link_device_id", None)
+    if config:
+        options["door_contact"] = config
+    else:
+        options.pop("door_contact", None)
+    if options != entry.options:
         hass.config_entries.async_update_entry(entry, options=options)
+    if old != config:
         runtime["door_reminder"].configure()
     connection.send_result(msg["id"])
 

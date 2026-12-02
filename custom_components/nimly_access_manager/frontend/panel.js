@@ -97,8 +97,23 @@ function notificationOptions(hass, selected) {
   return options.join('');
 }
 
+function mqttLockOptions(hass, selected) {
+  const devices = new Map();
+  for (const entity of Object.values(hass.entities || {})) {
+    if (entity.platform !== 'mqtt' || !entity.entity_id.startsWith('lock.') || !entity.device_id || devices.has(entity.device_id)) continue;
+    const name = hass.states[entity.entity_id]?.attributes?.friendly_name;
+    devices.set(entity.device_id, name ? name + ' · ' + entity.entity_id : entity.entity_id);
+  }
+  const options = ['<option value="">Automatiskt</option>'];
+  for (const [id, label] of [...devices].sort((a, b) => a[1].localeCompare(b[1], 'sv'))) {
+    options.push(`<option value="${escapeHtml(id)}" ${id === selected ? 'selected' : ''}>${escapeHtml(label)}</option>`);
+  }
+  if (selected && !devices.has(selected)) options.push(`<option value="${escapeHtml(selected)}" selected>Tidigare valt lås (otillgängligt)</option>`);
+  return options.join('');
+}
+
+const unlockMessage = "{{ trigger.event.data.profile_name }} låste upp {{ trigger.event.data.lock_name }} {{ as_local(as_datetime(trigger.event.data.at)).strftime('%Y-%m-%d %H:%M:%S') }}.";
 function unlockAutomation() {
-  const message = "{{ trigger.event.data.profile_name }} låste upp {{ trigger.event.data.lock_name }} {{ as_local(as_datetime(trigger.event.data.at)).strftime('%Y-%m-%d %H:%M:%S') }}.";
   return {
     alias: 'Nimly Access – notis vid upplåsning',
     description: 'Upplåsningar från alla dörrar. Mottagare väljs per person och dörr i Nimly Access Manager.',
@@ -110,40 +125,65 @@ function unlockAutomation() {
 {% set previous = '${sharedRuleId}_' ~ trigger.event.data.entry_id %}
 {{ this.attributes.id == (previous if previous in ids else ids | first | default(none)) }}`}],
     actions: [{if:[{condition:'template', value_template:`{{ trigger.event.data.notify_target == '${familyTarget}' and '${familyTarget}' in states.notify | map(attribute='entity_id') }}`}],
-      then:[{action:'notify.send_message', target:{entity_id:familyTarget}, data:{message}}],
-      else:[{action:'{{ trigger.event.data.notify_target }}', data:{title:'{{ trigger.event.data.lock_name }} upplåst', message}}]}],
+      then:[{action:'notify.send_message', target:{entity_id:familyTarget}, data:{message:unlockMessage}}],
+      else:[{action:'{{ trigger.event.data.notify_target }}', data:{title:'{{ trigger.event.data.lock_name }} upplåst', message:unlockMessage}}]}],
     mode:'queued', max:100
   };
 }
 
-function automationState(hass, entryId) {
-  // Match the routing condition above, including explicitly disabled legacy rules.
-  const rules = Object.values(hass.states).filter(entity => entity.entity_id?.startsWith('automation.')
+function unlockAutomationStates(hass) {
+  return Object.values(hass.states).filter(entity => entity.entity_id?.startsWith('automation.')
     && typeof entity.attributes.id === 'string'
     && (entity.attributes.id === sharedRuleId || entity.attributes.id.startsWith(sharedRuleId + '_')))
     .sort((a, b) => a.attributes.id < b.attributes.id ? -1 : 1);
+}
+
+function automationState(hass, entryId) {
+  // Match the routing condition above, including explicitly disabled legacy rules.
+  const rules = unlockAutomationStates(hass);
   return rules.find(entity => entity.attributes.id === sharedRuleId + '_' + entryId) ?? rules[0];
 }
 
-async function ensureUnlockAutomation(hass, entryId) {
-  const state = automationState(hass, entryId);
-  const id = state?.attributes.id ?? sharedRuleId;
+function isOriginalDoorRule(config, entryId) {
+  const triggers = config.triggers ?? config.trigger;
+  const conditions = config.conditions ?? config.condition;
+  const actions = config.actions ?? config.action;
+  const event = triggers?.[0];
+  const filter = conditions?.[0];
+  const send = actions?.[0];
+  const template = value => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+  return triggers?.length === 1 && (event?.trigger ?? event?.platform) === 'event'
+    && event.event_type === 'nimly_access_event' && event.event_data?.entry_id === entryId
+    && event.event_data.action === 'unlock' && typeof event.event_data.lock_id === 'string'
+    && Object.keys(event.event_data).length === 3 && Object.keys(event).length === 3
+    && conditions?.length === 1 && filter?.condition === 'template' && Object.keys(filter).length === 2
+    && template(filter.value_template) === "{{ 'profile_id' in trigger.event.data and (trigger.event.data.get('notify_target') == 'persistent_notification.create' or trigger.event.data.get('notify_target', '') | regex_match('^notify[.]mobile_app_[a-z0-9_]+$')) }}"
+    && actions?.length === 1 && (send?.action ?? send?.service) === '{{ trigger.event.data.notify_target }}'
+    && Object.keys(send).length === 2 && Object.keys(send.data ?? {}).length === 2
+    && send.data.title === '{{ trigger.event.data.lock_name }} upplåst'
+    && template(send.data.message) === unlockMessage;
+}
+
+async function updateUnlockAutomation(hass, id, {create = false, legacyOnly = false} = {}) {
   const path = 'config/automation/config/' + encodeURIComponent(id);
   const rule = unlockAutomation();
   const response = await hass.fetchWithAuth('/api/' + path);
   if (response.ok) {
     const existing = await response.json();
-    const legacyDescription = `Personer och notismottagare väljs i Nimly Access Manager (${id.slice(sharedRuleId.length + 1)}).`;
-    if (existing.description !== rule.description && (id === sharedRuleId || existing.description !== legacyDescription)) {
+    const entryId = id.slice(sharedRuleId.length + 1);
+    const legacy = entryId && existing.description?.trim() === `Personer och notismottagare väljs i Nimly Access Manager (${entryId}).`;
+    if (legacyOnly && (!legacy || !isOriginalDoorRule(existing, entryId))) return;
+    if (existing.description !== rule.description && !legacy) {
       throw new Error('En annan automation använder redan samma ID.');
     }
-    const fields = ['description', 'triggers', 'conditions', 'actions', 'mode', 'max'];
+    const fields = ['description', 'triggers', 'conditions', 'actions'];
     if (fields.every(field => JSON.stringify(existing[field]) === JSON.stringify(rule[field]))) return;
     const {trigger, condition, action, ...settings} = existing;
-    await hass.callApi('POST', path, {...settings, ...rule, alias:existing.alias || rule.alias});
+    await hass.callApi('POST', path, {...settings, alias:existing.alias || rule.alias,
+      description:rule.description, triggers:rule.triggers, conditions:rule.conditions, actions:rule.actions});
     return;
   }
-  if (response.status !== 404 || state) throw new Error('Kunde inte läsa automationen i Home Assistant.');
+  if (response.status !== 404 || !create) throw new Error('Kunde inte läsa automationen i Home Assistant.');
   await hass.callApi('POST', path, rule);
 }
 
@@ -164,6 +204,7 @@ class NimlyAccessPanel extends HTMLElement {
     this.openProfileSections = new Set();
     this.selectedEntryId = null;
     this.requestId = 0;
+    this.legacyRuleChecks = new Map();
     this.historyPerson = '';
     this.historyCount = 10;
   }
@@ -203,6 +244,22 @@ class NimlyAccessPanel extends HTMLElement {
       this.data = selected ?? result.doors[0] ?? result;
       this.selectedEntryId = this.data.discovery_only ? null : this.data.entry_id;
       this.error = '';
+      const failures = [];
+      for (const entity of unlockAutomationStates(this._hass)) {
+        const id = entity.attributes.id;
+        if (id === sharedRuleId) continue;
+        if (!this.legacyRuleChecks.has(id)) {
+          this.legacyRuleChecks.set(id, updateUnlockAutomation(this._hass, id, {legacyOnly:true}));
+        }
+        try {
+          await this.legacyRuleChecks.get(id);
+        } catch {
+          this.legacyRuleChecks.delete(id);
+          failures.push(entity.attributes.friendly_name || entity.entity_id);
+        }
+        if (requestId !== this.requestId) return;
+      }
+      if (failures.length) this.error = 'Kunde inte uppdatera upplåsningsautomationerna i Home Assistant: ' + failures.join(', ');
     } catch (err) {
       if (requestId !== this.requestId) return;
       this.error = 'Kunde inte hämta data: ' + (err.message || 'okänt fel');
@@ -326,14 +383,23 @@ class NimlyAccessPanel extends HTMLElement {
       this.render();
     });
     root.querySelectorAll('[data-add-device]').forEach(el => el.onclick = () => this.addDevice(el.dataset.addDevice, el.dataset.sourceEntry));
+    root.querySelectorAll('a.door-main').forEach(link => link.onclick = event => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const {pathname, search, hash} = window.location;
+      window.history.pushState({from:pathname + search + hash}, '', link.pathname);
+      window.dispatchEvent(new CustomEvent('location-changed', {detail:{replace:false}}));
+    });
     root.querySelectorAll('[data-edit-contact]').forEach(el => el.onclick = () => {
       const door = this.doors.find(item => item.entry_id === el.dataset.editContact);
       if (!door) return;
       const config = door.door_contact || {};
       this.dialog = {type:'doorContact', entryId:door.entry_id, name:door.lock_name,
+        mqttDevice:door.mqtt_link_device_id || '',
         sensor:config.entity_id || '', target:config.target || '', minutes:config.delay_minutes ?? 5};
       this.render();
     });
+    root.querySelector('#door-mqtt-device')?.addEventListener('change', event => { this.dialog.mqttDevice = event.target.value; });
     root.querySelector('#door-contact')?.addEventListener('change', event => {
       this.dialog.sensor = event.target.value;
       if (!this.dialog.sensor) this.dialog.target = '';
@@ -346,9 +412,9 @@ class NimlyAccessPanel extends HTMLElement {
     root.querySelector('#door-delay')?.addEventListener('input', event => { this.dialog.minutes = event.target.value; });
     root.querySelector('[data-contact-form]')?.addEventListener('submit', event => {
       event.preventDefault();
-      const {entryId, sensor, target, minutes} = this.dialog;
+      const {entryId, mqttDevice, sensor, target, minutes} = this.dialog;
       this.run({type:'nimly_access_manager/door_contact', entry_id:entryId, entity_id:sensor,
-        target, delay_minutes:target ? Number(minutes) : 5});
+        mqtt_link_device_id:mqttDevice, target, delay_minutes:target ? Number(minutes) : 5});
     });
     root.querySelector('[data-act="refresh"]')?.addEventListener('click', () => this.refresh());
     root.querySelector('[data-act="create"]')?.addEventListener('click', () => this.openEditor(null));
@@ -592,7 +658,12 @@ class NimlyAccessPanel extends HTMLElement {
     this.notice = '';
     this.render();
     try {
-      if (target) await ensureUnlockAutomation(this._hass, door.entry_id);
+      if (target) {
+        const state = automationState(this._hass, door.entry_id);
+        const id = state?.attributes.id ?? sharedRuleId;
+        await this.legacyRuleChecks.get(id);
+        await updateUnlockAutomation(this._hass, id, {create:!state});
+      }
       await this._hass.callWS({type:'nimly_access_manager/unlock_notifications', entry_id:door.entry_id, profile_id:profile.id, target});
       this.notice = target ? `Notismottagare för ${profile.name} sparad.` : `Upplåsningsnotiser för ${profile.name} avstängda.`;
       this.dialog = null;
@@ -681,7 +752,8 @@ class NimlyAccessPanel extends HTMLElement {
       const sensors = Object.values(this._hass.states).filter(s => s.entity_id.startsWith('binary_sensor.')
         && types.includes(s.attributes.device_class)).sort((a,b) =>
         (a.attributes.friendly_name || a.entity_id).localeCompare(b.attributes.friendly_name || b.entity_id, 'sv'));
-      return `<form class="modal" data-contact-form><h2>Dörrsensor för ${escapeHtml(d.name)}</h2>
+      return `<form class="modal" data-contact-form><h2>Dörrinställningar för ${escapeHtml(d.name)}</h2>
+        <label>MQTT-lås för dörrlänken<select id="door-mqtt-device" ${this.loading?'disabled':''}>${mqttLockOptions(this._hass, d.mqttDevice)}</select></label>
         <label>Magnetkontakt<select id="door-contact" ${this.loading?'disabled':''}><option value="">Ingen dörrsensor</option>
         ${sensors.map(s => `<option value="${escapeHtml(s.entity_id)}" ${s.entity_id === d.sensor?'selected':''}>${escapeHtml(s.attributes.friendly_name || s.entity_id)}${s.attributes.friendly_name ? ' · ' + escapeHtml(s.entity_id) : ''}</option>`).join('')}
         ${d.sensor && !sensors.some(s => s.entity_id === d.sensor) ? `<option value="${escapeHtml(d.sensor)}" selected>${escapeHtml(d.sensor)} (otillgänglig)</option>` : ''}</select></label>
@@ -1081,7 +1153,7 @@ class NimlyAccessPanel extends HTMLElement {
       .door-tile strong{font-size:15px;line-height:1.3}
       .door-status{margin-top:4px;color:var(--secondary-text-color,#68727e);font-size:12px;line-height:1.4}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b10</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b11</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}
