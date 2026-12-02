@@ -83,22 +83,56 @@ test('door overview combines independent readings and reacts to a missing contac
   const update = states => { panel.hass = {...panel._hass, states}; };
   update({[id]:{state:'on'}});
   const open = panel.renderDoorOverview();
-  assert.match(open, /class="door-reading door-warning"/);
-  assert.match(open, /<strong>Öppen<\/strong> · Nimly visar låst/);
+  assert.match(open, /class="door-tile door-alert" data-edit-contact="house"/);
+  assert.match(open, /icon="mdi:door-open"/);
+  assert.match(open, /Öppen · Låst/);
   assert.match(open, /Ingen dörrsensor · Låsstatus okänd/);
   assert.match(open, /&lt;Bakdörr&gt;/);
   update({[id]:{state:'on'}, 'sensor.light':{state:'45'}});
   assert.equal(renders, 1);
   update({[id]:{state:'off'}});
-  assert.match(panel.renderDoorOverview(), /Stängd · Nimly visar låst/);
-  assert.doesNotMatch(panel.renderDoorOverview(), /door-warning/);
+  assert.match(panel.renderDoorOverview(), /Stängd · Låst/);
+  assert.match(panel.renderDoorOverview(), /class="door-tile door-secure" data-edit-contact="house"/);
+  assert.doesNotMatch(panel.renderDoorOverview(), /door-alert/);
   for (const states of [{[id]:{state:'unknown'}}, {[id]:{state:'unavailable'}}, {}]) {
     update(states);
-    assert.match(panel.renderDoorOverview(), /Dörrläge okänt · Nimly visar låst/);
+    assert.match(panel.renderDoorOverview(), /Dörrläge okänt · Låst/);
+    assert.match(panel.renderDoorOverview(), /class="door-tile door-unknown" data-edit-contact="house"/);
   }
   panel.dialog = {type:'doorContact'};
   update({[id]:{state:'off'}});
   assert.equal(renders, 5);
+});
+
+test('door icons flag either known risk and require both readings to confirm a secure door', () => {
+  const {panel} = setup();
+  const id = 'binary_sensor.entre';
+  for (const [sensor, lock, tone, label] of [
+    ['off', 'LOCK', 'secure', 'Stängd · Låst'],
+    ['on', 'LOCKED', 'alert', 'Öppen · Låst'],
+    ['off', 'UNLOCK', 'alert', 'Stängd · Upplåst'],
+    [null, 'unlocked', 'alert', 'Ingen dörrsensor · Upplåst'],
+    ['unavailable', 'UNLOCKED', 'alert', 'Dörrläge okänt · Upplåst'],
+    ['on', undefined, 'alert', 'Öppen · Låsstatus okänd'],
+    ['off', 'JAMMED', 'alert', 'Stängd · Låset har fastnat'],
+    ['off', 'NOT_FULLY_LOCKED', 'alert', 'Stängd · Inte helt låst'],
+    ['off', 'UNKNOWN', 'unknown', 'Stängd · Låsstatus okänd'],
+    [null, 'locked', 'unknown', 'Ingen dörrsensor · Låst']
+  ]) {
+    panel.data.door_contact = sensor ? {entity_id:id} : {};
+    panel._hass.states = sensor ? {[id]:{state:sensor}} : {};
+    panel.data.lock_state = lock;
+    const tile = panel.renderDoorOverview();
+    assert.ok(tile.includes(`class="door-tile door-${tone}"`), label);
+    assert.ok(tile.includes(`class="door-status">${label}</span>`), label);
+    assert.ok(tile.includes(`aria-label="Kontor, ${label}. ${sensor ? 'Ändra' : 'Välj'} dörrsensor"`));
+    const icon = sensor === 'on' ? 'mdi:door-open' : sensor === 'off' ? 'mdi:door-closed' : 'mdi:door';
+    assert.ok(tile.includes(`icon="${icon}"`));
+  }
+  panel.data.door_contact = {entity_id:id};
+  panel._hass.states = {[id]:{state:'off'}};
+  Object.assign(panel.data, {inventory_received:true, present:false, lock_state:'locked'});
+  assert.match(panel.renderDoorOverview(), /door-tile door-unknown/);
 });
 
 test('selecting a sensor, enabling a reminder and disconnecting use the chosen door', () => {

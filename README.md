@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b7**
+Current packaged version: **1.0.0b8**
 
 ## Adding locks
 
@@ -53,10 +53,11 @@ of a tag at the door. Fingerprint enrollment requires Code Pro.
 
 ## Door contacts
 
-Under **Dörrar**, choose **Välj dörrsensor** beside the door and select its
-magnetic contact from Home Assistant. The panel shows the contact reading
-alongside the reported Nimly lock state and highlights an open door whose lock
-reports locked. An unavailable or missing contact shows **Dörrläge okänt**.
+Under **Dörrar**, select a door icon to configure its magnetic contact from
+Home Assistant. A green icon means the contact reports closed and Nimly reports
+locked. An open door, an unlocked lock or a lock fault turns the icon red.
+The icon is grey when a reading is missing and the other reading shows no
+warning. Each door also shows its position and lock state in text.
 
 Reminders are off by default. Choose a notification recipient and how many
 minutes the door may stay open (default 5). Home Assistant sends one reminder

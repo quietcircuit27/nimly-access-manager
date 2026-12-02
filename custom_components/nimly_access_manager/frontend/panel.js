@@ -56,6 +56,7 @@ const persistentTarget = 'persistent_notification.create';
 const mobileTarget = /^notify\.mobile_app_[a-z0-9_]+$/;
 const unlockMethods = {keypad:'PIN', rfid:'RFID-bricka', fingerprintsensor:'Fingeravtryck',
   zigbee:'Zigbee', self:'Låset', unattributed:'Ej identifierad', unknown:'Okänd'};
+const doorLockWarnings = {unlock:'Upplåst', unlocked:'Upplåst', not_fully_locked:'Inte helt låst', jammed:'Låset har fastnat'};
 const expiryEventLabels = {
   armed: 'Återkallelse schemalagd',
   due: 'Sluttiden nådd',
@@ -619,17 +620,26 @@ class NimlyAccessPanel extends HTMLElement {
   }
   renderDoorOverview() {
     if (!this.doors.length) return '';
-    return `<section class="door-overview"><h2>Dörrar</h2>${this.doors.map(door => {
+    const tiles = this.doors.map(door => {
       const id = door.door_contact?.entity_id;
       const state = id && this._hass?.states?.[id]?.state;
-      let position = 'Ingen dörrsensor';
-      if (id) position = state === 'on' ? 'Öppen' : state === 'off' ? 'Stängd' : 'Dörrläge okänt';
-      const mismatch = state === 'on' && ['lock','locked'].includes(door.lock_state?.toLowerCase());
-      return `<div class="door-reading${mismatch ? ' door-warning' : ''}">
-        <div><strong>${escapeHtml(door.lock_name)}</strong><p>${mismatch ? '<strong>Öppen</strong>' : position} · ${escapeHtml(door.lock_summary || 'Låsstatus okänd')}</p></div>
-        <button data-edit-contact="${escapeHtml(door.entry_id)}">${id ? 'Ändra dörrsensor' : 'Välj dörrsensor'}</button>
-      </div>`;
-    }).join('')}</section>`;
+      const position = state === 'on' ? 'Öppen' : state === 'off' ? 'Stängd' : id ? 'Dörrläge okänt' : 'Ingen dörrsensor';
+      const icon = state === 'on' ? 'mdi:door-open' : state === 'off' ? 'mdi:door-closed' : 'mdi:door';
+      const lock = door.inventory_received && door.present === false ? null : door.lock_state?.toLowerCase();
+      const locked = lock === 'locked' || lock === 'lock';
+      const warning = doorLockWarnings[lock];
+      const status = `${position} · ${locked ? 'Låst' : warning || 'Låsstatus okänd'}`;
+      const tone = state === 'on' || warning ? 'alert' : state === 'off' && locked ? 'secure' : 'unknown';
+      const name = escapeHtml(door.lock_name);
+      const action = id ? 'Ändra dörrsensor' : 'Välj dörrsensor';
+      return `<button type="button" class="door-tile door-${tone}" data-edit-contact="${escapeHtml(door.entry_id)}"
+        aria-label="${name}, ${status}. ${action}" title="${action} för ${name}">
+        <ha-icon class="door-settings" icon="mdi:cog-outline" aria-hidden="true"></ha-icon>
+        <span class="door-symbol" aria-hidden="true"><ha-icon icon="${icon}"></ha-icon></span>
+        <strong>${name}</strong><span class="door-status">${status}</span>
+      </button>`;
+    }).join('');
+    return `<section class="door-overview"><h2>Dörrar</h2><div class="door-grid">${tiles}</div></section>`;
   }
   renderDialog() {
     const d = this.dialog;
@@ -1024,14 +1034,25 @@ class NimlyAccessPanel extends HTMLElement {
       .diagnostics{margin-top:18px;border:1px solid var(--divider-color,#d9dde2);border-radius:14px;background:var(--card-background-color,#fff);overflow:hidden}.diagnostics>summary{cursor:pointer;padding:15px 17px;font-weight:700;list-style:none;display:flex;align-items:center;justify-content:space-between}.diagnostics>summary::-webkit-details-marker{display:none}.diagnostics>summary::after{content:'›';font-size:24px;line-height:1;transform:rotate(90deg);transition:transform .15s}.diagnostics[open]>summary::after{transform:rotate(-90deg)}.diagnostic-body{border-top:1px solid var(--divider-color,#e2e5e8);padding:16px}.diag-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px}.diag-grid div{background:var(--secondary-background-color,#f4f6f7);border-radius:9px;padding:9px}.diag-grid span{display:block;font-size:10px;text-transform:uppercase;color:var(--secondary-text-color,#68727e)}.diag-grid strong{display:block;font-size:12px;margin-top:3px}.diag-table-wrap{overflow-x:auto}.diag-table-wrap table{width:100%;border-collapse:collapse;text-align:left;font-size:12px}.diag-table-wrap th,.diag-table-wrap td{padding:7px;border-bottom:1px solid var(--divider-color,#e2e5e8);white-space:nowrap}.pilot-note{font-size:12px;color:var(--secondary-text-color,#68727e);line-height:1.55;margin:14px 2px 0}
       .device-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}.device-controls select{font:inherit;max-width:100%}.history{margin-top:18px}.history select{max-width:100%;font:inherit;color:inherit;background:var(--card-background-color,#fff)}.history [data-history-more]{margin-top:10px}
       @media(max-width:650px){.wrap{padding:14px 10px 58px}header{align-items:center}h1{font-size:23px}.header-actions .lock-summary{display:none}.people-shell{padding:14px 10px}.people-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.person-tile{padding:10px 2px}.person-avatar{width:76px;height:76px}.profile-expanded{padding:12px}.expanded-head{align-items:center}.expanded-head-actions .status-pill{display:none}.access-facts{grid-template-columns:1fr}.access-actions button{flex:1 1 calc(50% - 7px)}.diag-grid{grid-template-columns:repeat(2,1fr)}.profile-tech dl{grid-template-columns:1fr}.dateparts{grid-template-columns:1fr 1fr}.dateparts label:first-of-type{grid-column:1/-1}}
-      .door-overview{margin-bottom:18px}.door-reading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;margin-top:8px;padding:12px 14px;border:1px solid var(--divider-color,#d9dde2);border-radius:12px;background:var(--card-background-color,#fff)}.door-reading p{margin:4px 0 0}.door-warning{border-inline-start:4px solid var(--warning-color,#ef9c00)}
+      .door-overview{margin-bottom:20px}
+      .door-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(158px,calc((100% - 10px) / 2)),1fr));gap:10px;margin-top:10px}
+      .door-tile{--door-color:var(--secondary-text-color,#68727e);position:relative;display:flex;flex-direction:column;align-items:center;min-width:0;padding:16px 10px 14px;border-radius:16px;background:var(--card-background-color,#fff);text-align:center;overflow-wrap:anywhere}
+      .door-tile.door-secure{--door-color:var(--success-color,#23885a)}
+      .door-tile.door-alert{--door-color:var(--error-color,#c43b3b)}
+      .door-tile:hover{border-color:var(--door-color);filter:none}
+      .door-tile:focus-visible{outline:2px solid var(--primary-color,#1679c5);outline-offset:2px}
+      .door-symbol{display:grid;place-items:center;width:56px;height:56px;margin-bottom:9px;border-radius:50%;color:var(--door-color);background:color-mix(in srgb,currentColor 12%,transparent)}
+      .door-symbol ha-icon{--mdc-icon-size:34px;--icon-primary-color:var(--door-color);width:34px;height:34px}
+      .door-settings{--mdc-icon-size:15px;position:absolute;inset:10px 10px auto auto;width:15px;height:15px;color:var(--secondary-text-color,#68727e)}
+      .door-tile strong{font-size:15px;line-height:1.3}
+      .door-status{margin-top:4px;color:var(--secondary-text-color,#68727e);font-size:12px;line-height:1.4}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b7</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b8</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert">${escapeHtml(this.notice)}</p>`:''}
-      ${!this.dialog ? doors.map(renderDoorAlerts).join('') : ''}
       ${!this.dialog ? this.renderDoorOverview() : ''}
+      ${!this.dialog ? doors.map(renderDoorAlerts).join('') : ''}
       ${this.dialog ? this.renderDialog() : !d ? '' : `<section class="people-shell"><div class="people-shell-head"><div><h2>Användare</h2><p class="muted">Tryck på en person för att visa access och inställningar.</p></div><button class="primary" data-act="create">+ Lägg till</button></div>${groups}</section>`}
       ${d && !d.discovery_only && !this.dialog ? this.renderHistory() : ''}
       ${doors.length && !this.dialog ? `<details class="diagnostics" data-diagnostics ${this.diagnosticsOpen ? 'open' : ''}><summary>Diagnostik och systeminformation</summary><div class="diagnostic-body">${doors.map(renderDiagnostics).join('')}</div></details>` : ''}

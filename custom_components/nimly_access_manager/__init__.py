@@ -53,7 +53,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b7",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b8",
         require_admin=True,
     )
     return True
