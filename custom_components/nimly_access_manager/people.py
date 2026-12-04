@@ -3,8 +3,7 @@ import asyncio
 from uuid import uuid4
 
 from .const import DOMAIN
-from .enrollment import held, tag_id_for
-from .slot_allocator import SLOT_RANGES, occupied_slots
+from .slot_allocator import SLOT_RANGES, held, slot_claims, tag_id_for
 
 DIRECTORY = f"{DOMAIN}.people"
 
@@ -15,12 +14,18 @@ class PersonError(ValueError):
         self.code = code
 
 
-def _occupied(hass):
-    slots = set()
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-        slots.update(occupied_slots(entry.options, runtime))
-    return slots
+def other_door_slots(hass, entry=None, shared_tag=None):
+    """Find unavailable numbers and existing slots for the same tag on other doors."""
+    used, preferred = set(), []
+    for other in hass.config_entries.async_entries(DOMAIN):
+        if entry and other.entry_id == entry.entry_id:
+            continue
+        runtime = hass.data.get(DOMAIN, {}).get(other.entry_id)
+        used.update(slot_claims(other.options, runtime, shared_tag=shared_tag))
+        if shared_tag:
+            preferred.extend(row["slot"] for row in held(other.options, "rfid")
+                             if row["state"] != "slot_occupied" and (row["profile_id"], tag_id_for(row)) == shared_tag)
+    return used, preferred
 
 
 def _include_legacy_tags(rows, entries):
@@ -64,7 +69,8 @@ async def setup_people(hass, store):
     entries = sorted(hass.config_entries.async_entries(DOMAIN),
                      key=lambda e: (not e.data.get("legacy"), e.entry_id))
     taken = {p["user_id"] for p in rows.values()}
-    unavailable = taken | _occupied(hass)
+    occupied, _ = other_door_slots(hass)
+    unavailable = taken | occupied
     legacy = {}
     for entry in entries:
         for p in entry.options.get("profiles", []):
@@ -121,7 +127,8 @@ async def save_person(hass, fields, profile_id=None):
         if old:
             user_id = old["user_id"]
         else:
-            used = _occupied(hass) | {p["user_id"] for p in rows.values()}
+            occupied, _ = other_door_slots(hass)
+            used = occupied | {p["user_id"] for p in rows.values()}
             user_id = next((n for n in SLOT_RANGES[fields["category"]] if n not in used), None)
             if user_id is None:
                 raise PersonError("no_free_slots", "Alla användar-ID:n i kategorin är reserverade.")
@@ -204,8 +211,13 @@ async def remove_person(hass, pid):
             state["removing"].discard(pid)
 
 
-def reserved(hass, slot):
-    return slot in hass.data[DIRECTORY]["reserving"] or any(p["user_id"] == slot for p in people(hass).values())
+def reserved_person_ids(hass):
+    return hass.data[DIRECTORY]["reserving"] | {p["user_id"] for p in people(hass).values()}
+
+
+def door_slot_claims(hass, entry):
+    runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    return slot_claims(entry.options, runtime, person_ids=reserved_person_ids(hass))
 
 
 def door_profiles(hass, entry):
@@ -242,7 +254,7 @@ def credential_target(hass, entry, pid, *, allow_new=False, physical=False):
         raise PersonError("not_found", "Användaren har ingen PIN-plats på dörren.")
     owner = entry.options.get("managed_slots", {}).get(str(slot))
     if (owner not in (None, pid) or any(r["slot"] == slot and r["id"] != pid for r in refs)
-            or (not has_pin_slot and slot in occupied_slots(entry.options, hass.data.get(DOMAIN, {}).get(entry.entry_id)))):
+            or (not has_pin_slot and slot in slot_claims(entry.options, hass.data.get(DOMAIN, {}).get(entry.entry_id)))):
         raise PersonError("slot_taken", f"Plats {slot} är upptagen på den valda dörren.")
     return target
 

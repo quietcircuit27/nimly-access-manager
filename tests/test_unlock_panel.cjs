@@ -8,6 +8,7 @@ let Panel;
 const panelWindow = {};
 vm.runInNewContext(readFileSync(resolve(__dirname, '../custom_components/nimly_access_manager/frontend/panel.js'), 'utf8'), {
   HTMLElement:class { attachShadow() {} },
+  crypto:require('node:crypto').webcrypto,
   window:panelWindow, CustomEvent:class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
   customElements:{get() {}, define(_name, component) { Panel = component; }}
 });
@@ -637,7 +638,7 @@ test('create a tag for the person, then guide each door under the same tag', asy
   const front = {...panel.data, model:'NimlyCodePRO', supported:true, lock_name:'Huvudentré'};
   const back = {...front, entry_id:'back', lock_name:'Groventré', model:'NimlyCode', profiles:[]};
   const tag = {id:'green', label:'Grön <ring>'};
-  const row = {id:'grant', tag_id:tag.id, label:tag.label, slot:31, profile_id:'b', state:'reserved'};
+  const row = {id:'grant', tag_id:tag.id, label:tag.label, slot:200, profile_id:'b', state:'reserved'};
   panel.data = front;
   panel.overview = {people:[owner], doors:[]};
   panel.expandedProfileId = owner.id;
@@ -654,7 +655,7 @@ test('create a tag for the person, then guide each door under the same tag', asy
     return row;
   };
   panel.dialog = {type:'newTag', profile:owner, id:tag.id, label:tag.label};
-  assert.match(panel.renderDialog(), /RFID-plats 031 på varje dörr/);
+  assert.match(panel.renderDialog(), /En RFID-plats reserveras när du väljer dörr/);
   await panel.saveTag();
   assert.deepEqual(calls[0], {type:'nimly_access_manager/tag_create', profile_id:'b', tag_id:'green', label:tag.label});
   assert.equal(panel.dialog, null);
@@ -664,34 +665,34 @@ test('create a tag for the person, then guide each door under the same tag', asy
   panel.dialog = {type:'chooseDoor', profile:owner, method:'rfid', tag};
   await panel.selectCredentialDoor('back');
   assert.deepEqual(calls[1], {type:'nimly_access_manager/enroll', entry_id:'back', profile_id:'b', method:'rfid', tag_id:'green'});
-  assert.match(panel.renderDialog(), /Grön &lt;ring&gt; · plats 031/);
+  assert.match(panel.renderDialog(), /Grön &lt;ring&gt; · plats 200/);
+  assert.match(panel.renderDialog(), /användarplats <b>200<\/b>/);
   panel.dialog = null;
-  assert.match(render(), /Groventré<\/td><td>031<\/td>\s*<td>Reserverad/);
+  assert.match(render(), /Groventré<\/td><td>200<\/td>\s*<td>Reserverad/);
   assert.doesNotMatch(render(), /data-remove-tag/);
   assert.deepEqual(panel.credentialDoors('rfid', 'b', 'green').map(d => d.entry_id), ['house']);
   front.profiles = [{...owner, slot:31, rfid_tags:[{...row, id:'other', slot:100, state:'verified'}]}];
   const html = render();
   assert.equal((html.match(/<strong>Grön &lt;ring&gt;<\/strong>/g) || []).length, 1);
-  assert.match(html, /Vid ny registrering används plats 031/);
   assert.match(html, /Huvudentré<\/td><td>100<\/td>\s*<td>Verifierad med provupplåsning/);
-  assert.match(html, /data-guide="other"[^>]*>Visa guide för platsbyte/);
+  assert.match(html, /data-guide="other"[^>]*>Hantera/);
   assert.doesNotMatch(html, /data-tag-door=|<ring>/);
   panel.data = front;
   const legacy = front.profiles[0].rfid_tags[0];
   legacy.state = 'reserved';
   panel.dialog = {type:'doorGuide', profileId:'b', method:'rfid', row:legacy};
-  assert.match(panel.renderDialog(), /Appen har sparat plats 100 för den här dörren/);
-  assert.doesNotMatch(panel.renderDialog(), /data-enrollment-change="ready"/);
+  assert.match(panel.renderDialog(), /<b>#03<\/b>, sedan <b>100<\/b>/);
+  assert.match(panel.renderDialog(), /data-enrollment-change="ready"/);
   panel.data = back;
   row.state = 'slot_occupied';
   panel.dialog.row = row;
   const conflict = panel.renderDialog();
-  assert.match(conflict, /RFID-plats 031 är upptagen på Groventré/);
-  assert.match(conflict, /data-enrollment-change="resume"/);
+  assert.match(conflict, /Plats 200 är upptagen/);
+  assert.match(conflict, /data-enrollment-change="reassign"/);
   assert.doesNotMatch(conflict, /data-enrollment-change="ready"|data-rfid-revoke/);
 });
 
-test('an unverified link on an older slot explains both numbers and blocks only that tag', () => {
+test('an existing physical slot stays manageable when adding the same tag on another door', () => {
   const {panel} = setup();
   const tag = {id:'green', label:'nyckelbricka grön'};
   const owner = {id:'a', name:'Anna', user_id:3, category:'family', tags:[tag]};
@@ -706,11 +707,10 @@ test('an unverified link on an older slot explains both numbers and blocks only 
   panel.shadowRoot = {innerHTML:'', querySelector:() => null, querySelectorAll:() => []};
   const render = () => { Panel.prototype.render.call(panel); return panel.shadowRoot.innerHTML; };
   const html = render();
-  assert.match(html, /Vid ny registrering används plats 003 \(personens användar-ID\)/);
-  assert.match(html, /<th>Sparad plats<\/th>/);
   assert.match(html, /Huvudentré<\/td><td>100<\/td>\s*<td>Ingen bekräftad provupplåsning/);
-  assert.match(html, /Visa guide för platsbyte/);
-  assert.doesNotMatch(html, /data-tag-door="green"/);
+  assert.match(html, /data-guide="green"[^>]*>Hantera/);
+  assert.match(html, /data-tag-door="green"/);
+  assert.deepEqual(panel.credentialDoors('rfid', owner.id, 'green').map(d => d.entry_id), ['back']);
   assert.equal(panel.credentialDoors('rfid', owner.id, 'other').length, 2);
   panel.dialog = {type:'doorGuide', profileId:owner.id, method:'rfid', row:link};
   assert.match(panel.renderDialog(), /Prova brickan i Huvudentré/);
@@ -722,4 +722,65 @@ test('an unverified link on an older slot explains both numbers and blocks only 
   const cleared = render();
   assert.match(cleared, /data-tag-door="green"/);
   assert.doesNotMatch(cleared, /guide för platsbyte/);
+});
+
+test('a pending fingerprint on the PIN slot opens a recovery guide, then uses its replacement', async () => {
+  const {panel} = setup();
+  const method = 'fingerprintsensor';
+  const row = {id:'old', profile_id:'a', label:'Tumme', slot:3, state:'reserved', slot_conflict:true};
+  const profile = {id:'a', name:'Anna', slot:3, user_id:3, managed:true, fingerprints:[row]};
+  panel.data = {...panel.data, model:'NimlyCodePRO', profiles:[profile]};
+  panel.dialog = {type:'doorGuide', profileId:'a', method, row};
+  const guide = panel.renderDialog();
+  assert.match(guide, /Plats 003 är upptagen/);
+  assert.match(guide, /data-enrollment-change="reassign">Välj ny plats/);
+  assert.doesNotMatch(guide, /#04|data-enrollment-change="ready"/);
+  const button = {dataset:{enrollmentChange:'reassign'}};
+  panel.shadowRoot = {querySelector:() => null, querySelectorAll:s => s === '[data-enrollment-change]' ? [button] : []};
+  panel.bindEvents();
+  const calls = [];
+  panel._hass.callWS = async msg => {
+    calls.push({...msg});
+    const replacement = {...row, id:'new', slot:51, slot_conflict:false};
+    profile.fingerprints = [replacement];
+    return replacement;
+  };
+  const previous = panelWindow.confirm;
+  try {
+    panelWindow.confirm = () => false;
+    await button.onclick();
+    assert.equal(calls.length, 0);
+    panelWindow.confirm = () => true;
+    await button.onclick();
+    assert.deepEqual(calls, [{type:'nimly_access_manager/enrollment_change', entry_id:'house', method,
+      credential_id:'old', operation:'reassign', confirm_slot_empty:true}]);
+    assert.match(panel.renderDialog(), /<b>#04<\/b>, sedan <b>051<\/b>/);
+  } finally { panelWindow.confirm = previous; }
+});
+
+test('retrying the same fingerprint form keeps its request ID and a new finger gets another', () => {
+  const {panel} = setup();
+  const profile = {id:'a', name:'Anna', user_id:3};
+  const method = 'fingerprintsensor';
+  panel.data = {...panel.data, model:'NimlyCodePRO', supported:true};
+  panel.overview = {people:[profile], doors:[panel.data]};
+  let submit;
+  const reserve = {addEventListener:(_event, listener) => { submit = listener; }};
+  panel.shadowRoot = {querySelector:s => s === '[data-reserve]' ? reserve : s === '#physical-label' ? {value:'Tumme'} : null,
+    querySelectorAll:() => []};
+  const calls = [];
+  panel.run = command => calls.push({...command});
+  const open = () => {
+    panel.dialog = {type:'chooseDoor', profile, method};
+    panel.selectCredentialDoor('house');
+    panel.bindEvents();
+  };
+  open();
+  submit();
+  submit();
+  open();
+  submit();
+  assert.match(calls[0].request_id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.notEqual(calls[0].request_id, calls[2].request_id);
 });

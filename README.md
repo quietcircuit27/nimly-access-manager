@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b13**
+Current packaged version: **1.0.0b14**
 
 ## Adding locks
 
@@ -81,31 +81,29 @@ per continuous opening, even with the panel closed. Closing the door or losing
 the contact reading cancels the timer. If the contact already reports open
 when monitoring starts or its settings change, a fresh countdown starts.
 
-## RFID tags
+## RFID tags and fingerprints
 
-Open the person and choose **Lägg till bricka**. Name the physical tag once.
-The person's reserved user ID is the RFID slot on every door. For example,
-Bobi's ID 031 means RFID slot 031 on both Huvudentré and Groventré.
-Choose a door now or return to the person's **Brickor** list later. The guide
-shows how to register the tag at the keypad. If the slot is occupied, resolve
-the conflict on that door before continuing on the same slot. Each door can
-have one tag on the person's RFID slot.
-Select **Jag är klar – prova upplåsning** and unlock that door with the tag.
-A matching RFID unlock within two minutes confirms that door's registration.
-Use **Lägg till dörr** on the same tag for the next door.
+Open the person and choose **Lägg till bricka** or **Lägg till fingeravtryck**.
+Each new tag or fingerprint gets its own slot. The app checks PIN assignments,
+other credentials, pending registrations and occupied slots reported by your
+doors. It first looks in 051–199 for fingerprints and 200–999 for tags to leave
+room for PINs. If that range fills up, it checks the remaining user slots
+supported by the lock.
 
-The tag stays with the person when you remove its last door. After removing
-the tag at the lock and checking that it is rejected, choose **Frigör tom
-plats**. A tag without door registrations can be removed from the person's
-list. On upgrade, each existing door registration keeps its slot and status.
-The tag card shows the slot for new registrations and the slot saved for each
-door (**Sparad plats**). **Ingen bekräftad provupplåsning** means the app has a
-saved link without a confirmed test unlock. If a saved slot differs from the
-person's ID, **Visa guide för platsbyte** explains how to check that slot at
-the door before registering the tag on the person's fixed slot. Adding another
-door becomes available once the old slot has been resolved.
-Older registrations with the same label are kept as separate tags because
-the old records do not identify a shared physical tag.
+Name each physical tag once. Choose **Lägg till dörr** on that tag to use it on
+another door. The app reuses the tag's slot there when it is available. The
+guide and the door list show the actual slot for each door. At the keypad,
+register the credential on the slot shown in the guide, select **Jag är klar –
+prova upplåsning**, and unlock that door with the credential within two minutes.
+
+If you recognise a proposed slot as occupied, choose **Platsen används redan**
+before programming. The app records the conflict and looks for another slot.
+For an older pending registration that overlaps a PIN or another credential,
+open **Visa guide** and choose **Välj ny plats**. If you already enrolled that
+fingerprint or tag at the lock, remove that credential there and verify that
+the lock rejects it before changing its slot. Existing working registrations
+keep their saved door and slot. A tag stays in the person's list after its last
+door registration is removed.
 
 ## Unlock history and notifications
 

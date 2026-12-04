@@ -43,9 +43,8 @@ function readDateTimeParts(root,prefix) {
 const methodLabel = (method) => method === 'rfid' ? 'Bricka' : 'Fingeravtryck';
 const padSlot = (slot) => String(slot).padStart(3, '0');
 const pendingCredential = (row) => ['reserved', 'awaiting_unlock', 'slot_occupied'].includes(row.state);
-function hasOlderTagSlot(profile, tagId) {
-  return profile?.rfid_tags?.some(row => row.state !== 'revoked' && (row.tag_id ?? row.id) === tagId && row.slot !== profile.user_id);
-}
+const newRegistrationId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte => byte.toString(16).padStart(2, '0')).join('');
 function physicalRows(profile) {
   return [...(profile.rfid_tags || []).map(r => ({...r, method:'rfid'})),
           ...(profile.fingerprints || []).map(r => ({...r, method:'fingerprintsensor'}))]
@@ -308,7 +307,6 @@ class NimlyAccessPanel extends HTMLElement {
     this.render();
   }
   credentialDoors(method, profileId, tagId) {
-    if (tagId && this.doors.some(door => hasOlderTagSlot(door.profiles.find(p => p.id === profileId), tagId))) return [];
     return this.doors.filter(door => {
       if (method === 'pin') {
         return door.supports_pin && !door.profiles.some(p => p.id === profileId && p.managed);
@@ -329,7 +327,7 @@ class NimlyAccessPanel extends HTMLElement {
       return this.run({type:'nimly_access_manager/enroll', method, profile_id:profile.id, tag_id:tag.id}, null,
         row => ({type:'doorGuide', profileId:profile.id, method, row}));
     }
-    this.dialog = {type:'newPhysical', method, profileId:profile.id};
+    this.dialog = {type:'newPhysical', method, profileId:profile.id, requestId:newRegistrationId()};
     this.render();
   }
   openPin(id, operation) {
@@ -360,7 +358,7 @@ class NimlyAccessPanel extends HTMLElement {
         this.notice = `Användaren är sparad med ID ${padSlot(result.user_id)}.`;
         this.expandedProfileId = result.profile_id;
       }
-      if (command.operation === 'occupied' && !result) {
+      if (command.operation === 'occupied' && result?.state === 'slot_occupied') {
         this.notice = 'Platsen är markerad som upptagen. Alla platser för metoden är nu upptagna.';
       }
       this.dialog = nextDialog && result ? nextDialog(result) : null;
@@ -465,8 +463,7 @@ class NimlyAccessPanel extends HTMLElement {
     });
     root.querySelector('[data-new-tag]')?.addEventListener('click', el => {
       const profile = this.people.find(p => p.id === el.currentTarget.dataset.newTag);
-      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-      this.dialog = {type:'newTag', profile, id, label:''};
+      this.dialog = {type:'newTag', profile, id:newRegistrationId(), label:''};
       this.render();
     });
     root.querySelector('#tag-label')?.addEventListener('input', e => { this.dialog.label = e.target.value; });
@@ -490,9 +487,9 @@ class NimlyAccessPanel extends HTMLElement {
         `Ta bort ${profile.name} från användarregistret och frigör ID ${padSlot(profile.user_id)}?${profile.tags?.length ? ' Personens brickor tas också bort ur appen.' : ''}`);
     });
     root.querySelector('[data-reserve]')?.addEventListener('click', () => {
-      const {method, profileId} = this.dialog;
+      const {method, profileId, requestId} = this.dialog;
       const label = root.querySelector('#physical-label').value.trim() || methodLabel(method);
-      this.run({type:'nimly_access_manager/enroll', profile_id:profileId, method, label}, null,
+      this.run({type:'nimly_access_manager/enroll', profile_id:profileId, method, label, request_id:requestId}, null,
         row => ({type:'doorGuide', profileId, method, row}));
     });
     root.querySelectorAll('[data-guide]').forEach(el => el.onclick = () => {
@@ -509,13 +506,12 @@ class NimlyAccessPanel extends HTMLElement {
         command.confirm_slot_empty = true;
         confirmation = `Frigör plats ${padSlot(row.slot)} för ${methodLabel(method).toLowerCase()} på ${this.data.lock_name}? Bekräfta att den aldrig registrerades eller har raderats och kontrollerats vid dörren.`;
       } else if (operation === 'occupied') {
-        confirmation = method === 'rfid' ? `Pausa registreringen på ${this.data.lock_name}? Brickan behåller plats ${padSlot(row.slot)}.`
-          : 'Markera platsen som upptagen sedan tidigare och tilldela en annan plats?';
-      } else if (operation === 'resume') {
+        confirmation = `Markera plats ${padSlot(row.slot)} som upptagen på ${this.data.lock_name} och välj en annan plats?`;
+      } else if (operation === 'reassign') {
         command.confirm_slot_empty = true;
-        confirmation = `Har du kontrollerat vid ${this.data.lock_name} att RFID-plats ${padSlot(row.slot)} är tom?`;
+        confirmation = `Har du kontrollerat att plats ${padSlot(row.slot)} på ${this.data.lock_name} är fri från just ${method === 'rfid' ? 'den här brickan' : 'det här fingeravtrycket'}?`;
       }
-      this.run(command, confirmation, ['release', 'cancel'].includes(operation) ? null :
+      return this.run(command, confirmation, ['release', 'cancel'].includes(operation) ? null :
         next => ({type:'doorGuide', profileId, method, row:next}));
     });
     root.querySelectorAll('[data-rfid-revoke]').forEach(el=>el.addEventListener('click',()=>this.revokeRfid(el.dataset.rfidRevoke)));
@@ -787,15 +783,14 @@ class NimlyAccessPanel extends HTMLElement {
     }
     if (d.type === 'newTag') {
       return `<section class="modal"><h2>Lägg till bricka för ${escapeHtml(d.profile.name)}</h2>
-        <p>RFID-plats ${escapeHtml(padSlot(d.profile.user_id))} på varje dörr.</p>
+        <p>En RFID-plats reserveras när du väljer dörr.</p>
         <label>Namn på brickan<input id="tag-label" maxlength="60" value="${escapeHtml(d.label)}" placeholder="Till exempel grön nyckelbricka" autocomplete="off"></label>
         <div class="actions"><button data-act="cancel">Avbryt</button><button class="primary" data-save-tag>Spara bricka</button></div></section>`;
     }
     if (d.type === 'chooseDoor') {
       const methods = {pin:'PIN-kod', fingerprintsensor:'fingeravtryck'};
       return `<section class="modal"><h2>Välj dörr för ${escapeHtml(d.tag?.label ?? methods[d.method])}</h2>
-        <p>${escapeHtml(d.profile.name)} · Användar-ID ${escapeHtml(padSlot(d.profile.user_id))}</p>
-        ${d.tag ? `<p>Registrera brickan på RFID-plats ${escapeHtml(padSlot(d.profile.user_id))} vid den dörr du väljer.</p>` : ''}
+        <p>${escapeHtml(d.profile.name)}</p>
         <div class="actions">${this.credentialDoors(d.method, d.profile.id, d.tag?.id).map(door =>
           `<button data-credential-door="${escapeHtml(door.entry_id)}">${escapeHtml(door.lock_name)}</button>`).join('')}</div>
         <div class="actions"><button data-act="cancel">${d.tag ? 'Till användaren' : 'Avbryt'}</button></div></section>`;
@@ -837,21 +832,11 @@ class NimlyAccessPanel extends HTMLElement {
       const isTag = d.method === 'rfid';
       const codeModel = this.data.model === 'NimlyCode';
       let body;
-      if (isTag && row.slot !== profile.user_id) {
-        const newSlot = escapeHtml(padSlot(profile.user_id));
-        body = `<p>Appen har sparat plats ${slot} för den här dörren. Vid ny registrering används plats ${newSlot}, som är personens användar-ID.</p>`;
-        if (row.state === 'slot_occupied') {
-          body += `<p>Plats ${slot} är markerad som upptagen. Avbryt den gamla reservationen i appen och lägg sedan till dörren igen för att registrera brickan på plats ${newSlot}.</p>
-            <button data-enrollment-change="cancel">Avbryt reservationen</button>`;
-        } else {
-          if (row.state === 'linked_unverified') body += `<p>Kopplingen saknar en bekräftad provupplåsning. Prova brickan i ${escapeHtml(this.data.lock_name)}. Om den låser upp kan du se vilken plats låset rapporterar i händelseloggen.</p>`;
-          body += `<p>För att byta plats, kontrollera först vad som finns på plats ${slot} vid dörren. Om den här brickan finns där, ta bort den på låset och kontrollera att den avvisas.</p>
-            <p>När du vet att plats ${slot} är tom, välj ”Frigör tom plats”. Välj sedan ”Lägg till dörr” på brickan och följ guiden för plats ${newSlot}.</p>`;
-        }
-      } else if (row.state === 'slot_occupied') {
-        body = `<p>RFID-plats ${slot} är upptagen på ${escapeHtml(this.data.lock_name)}. Registreringen kan fortsätta när du har kontrollerat att platsen är tom vid dörren.</p>
-          <div class="actions"><button data-enrollment-change="cancel">Avbryt registreringen</button>
-          <button data-enrollment-change="resume">Platsen är nu tom</button></div>`;
+      if (row.slot_conflict || row.state === 'slot_occupied') {
+        body = `<p>Plats ${slot} är upptagen. Välj en ny plats för ${isTag ? 'brickan' : 'fingeravtrycket'}.</p>
+          <p>Om du redan har registrerat ${isTag ? 'brickan' : 'fingret'} på plats ${slot}, ta först bort just ${isTag ? 'brickan' : 'fingeravtrycket'} vid dörren och kontrollera borttagningen med en provupplåsning. PIN-koden kan ligga kvar.</p>
+          <div class="actions">${row.state === 'slot_occupied' ? '<button data-enrollment-change="cancel">Avbryt reservationen</button>' : ''}
+          <button class="primary" data-enrollment-change="reassign">Välj ny plats</button></div>`;
       } else if (row.state === 'reserved') {
         body = `<ol><li>Gå till knappsatsen på utsidan av ${escapeHtml(this.data.lock_name)}.</li>
           <li>${codeModel ? `Öppna registrering av nyckelbricka enligt manualen för din Nimly Code och ange användarplats <b>${slot}</b>.` : `Tryck <b>${isTag ? '#03' : '#04'}</b>, sedan <b>${slot}</b>, din masterkod och <b>#</b>.`}</li>
@@ -865,6 +850,7 @@ class NimlyAccessPanel extends HTMLElement {
           : `<p>Provlås upp ${escapeHtml(this.data.lock_name)} med ${isTag ? 'den nya brickan' : 'det registrerade fingret'} inom två minuter. Guiden uppdateras när låset rapporterar plats ${slot}.</p>`;
       } else {
         body = row.state === 'verified' ? '<p>Provupplåsningen är verifierad.</p>' : '<p>Kopplingen är sparad i appen. En bekräftad provupplåsning saknas.</p>';
+        if (isTag && row.state === 'linked_unverified') body += `<p>Prova brickan i ${escapeHtml(this.data.lock_name)} och kontrollera plats ${slot} i upplåsningshistoriken.</p>`;
         if (isTag) body += `<p>För att ta bort åtkomsten, radera brickan på plats ${slot} vid ${escapeHtml(this.data.lock_name)}. Kontrollera att brickan avvisas innan du frigör platsen i appen.</p>`;
         if (!isTag) body += `<p>Vid borttagning, använd <b>#04 ${slot} [masterkod] *0</b> på knappsatsen. Kontrollera att fingret inte längre låser upp innan du frigör platsen.</p>`;
       }
@@ -1018,10 +1004,9 @@ class NimlyAccessPanel extends HTMLElement {
       for (const t of physicalRows(p)) {
         const ownerTagId = t.method === 'rfid' ? (t.tag_id ?? t.id) : undefined;
         if (ownerTagId !== tag?.id) continue;
-        const olderSlot = tag && t.slot !== p.user_id;
-        const action = olderSlot ? 'Visa guide för platsbyte' : pendingCredential(t) ? 'Visa guide' : 'Hantera';
+        const action = pendingCredential(t) ? 'Visa guide' : 'Hantera';
         const button = `<button data-guide="${escapeHtml(t.id)}" data-profile="${escapeHtml(p.id)}">${action}</button>`;
-        const state = {reserved:'Reserverad', slot_occupied:'Platsen är upptagen', awaiting_unlock:'Väntar på provupplåsning', verified:'Verifierad med provupplåsning', linked_unverified:'Ingen bekräftad provupplåsning'}[t.state] || 'Okänd status';
+        const state = t.slot_conflict ? 'Platsen används redan' : {reserved:'Reserverad', slot_occupied:'Platsen är upptagen', awaiting_unlock:'Väntar på provupplåsning', verified:'Verifierad med provupplåsning', linked_unverified:'Ingen bekräftad provupplåsning'}[t.state] || 'Okänd status';
         rows.push(row(t.label ? `${methodLabel(t.method)} · ${t.label}` : methodLabel(t.method), t.slot, state, button));
       }
       return rows.join('');
@@ -1074,9 +1059,7 @@ class NimlyAccessPanel extends HTMLElement {
         const grants = access.map(([door, row]) => credentialRows(door, row, tag)).join('');
         const owner = `data-profile="${escapeHtml(p.id)}"`;
         return `<section class="lock-card"><strong>${escapeHtml(tag.label)}</strong>
-          <p>Vid ny registrering används plats ${escapeHtml(padSlot(p.user_id))} (personens användar-ID).</p>
           ${grants ? table(grants, true) : '<p class="fine">Ingen dörr tilldelad</p>'}
-          ${access.some(([, row]) => hasOlderTagSlot(row, tag.id)) ? '<p class="inline-note">Följ guiden för platsbyte innan du lägger till en dörr för brickan.</p>' : ''}
           <div class="access-actions">
             ${this.credentialDoors('rfid', p.id, tag.id).length ? `<button data-tag-door="${escapeHtml(tag.id)}" ${owner}>Lägg till dörr</button>` : ''}
             ${grants ? '' : `<button data-remove-tag="${escapeHtml(tag.id)}" ${owner}>Ta bort bricka</button>`}
@@ -1180,7 +1163,7 @@ class NimlyAccessPanel extends HTMLElement {
       .door-tile strong{font-size:15px;line-height:1.3}
       .door-status{margin-top:4px;color:var(--secondary-text-color,#68727e);font-size:12px;line-height:1.4}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b13</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b14</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert" role="status">${escapeHtml(this.notice)}</p>`:''}

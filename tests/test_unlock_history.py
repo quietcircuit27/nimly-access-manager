@@ -498,7 +498,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api._status(self.hass, self.entry)["unlock_history"], [])
         enroll = {"id": 4, "entry_id": "garage", "profile_id": "a", "label": "Bricka"}
         await api.ws_enroll(self.hass, conn, {**enroll, "method": "rfid"})
-        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 11)
+        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 200)
         conn.send_error.assert_not_called()
         await api.ws_enroll(self.hass, conn, {**enroll, "method": "fingerprintsensor"})
         self.assertEqual(conn.send_error.call_args.args[1], "unsupported_lock")
@@ -557,26 +557,24 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(target.options["rfid_credentials"][0]["tag_id"], tag["id"])
         front = self.entry.options["rfid_credentials"][0]
         back = garage.options["rfid_credentials"][0]
-        self.assertEqual((front["slot"], back["slot"]), (12, 12))
-        self.assertEqual(back["state"], "slot_occupied")
+        self.assertEqual((front["slot"], back["slot"]), (200, 200))
+        self.assertEqual(back["state"], "reserved")
         self.assertNotEqual(front["id"], back["id"])
         # A second physical tag cannot use a slot already held by the first on this door.
         await api.ws_tag_create(self.hass, conn, {**create, "tag_id": "b" * 32})
         await api.ws_enroll(self.hass, conn, {**grant, "tag_id": "b" * 32})
-        self.assertIn("redan tilldelad", conn.send_error.call_args.args[2])
-        self.assertEqual(self.entry.options["rfid_credentials"], [front])
+        second = conn.send_result.call_args.args[1]
+        self.assertEqual(second["slot"], 201)
+        self.assertEqual(self.entry.options["rfid_credentials"], [front, second])
         action = {"id": 1, "entry_id": "home", "credential_id": front["id"], "method": "rfid"}
         api.ws_enrollment_change(self.hass, conn, {**action, "operation": "occupied"})
         replacement = conn.send_result.call_args.args[1]
         self.assertEqual(replacement["tag_id"], tag["id"])
-        self.assertEqual((replacement["id"], replacement["slot"], replacement["state"]),
-                         (front["id"], front["slot"], "slot_occupied"))
-        api.ws_enrollment_change(self.hass, conn, {**action, "operation": "resume"})
-        self.assertEqual(conn.send_error.call_args.args[1], "confirmation_required")
-        for entry, row in [(self.entry, front), (garage, back)]:
-            api.ws_enrollment_change(self.hass, conn, {**action, "entry_id": entry.entry_id, "credential_id": row["id"],
-                                                       "operation": "resume", "confirm_slot_empty": True})
-            self.assertEqual(conn.send_result.call_args.args[1]["state"], "reserved")
+        self.assertEqual((replacement["slot"], replacement["state"]), (202, "reserved"))
+        self.assertEqual(self.entry.options["other_credential_slots"]["rfid"], [200])
+        api.ws_enrollment_change(self.hass, conn, {**action, "operation": "ready"})
+        self.assertEqual(conn.send_error.call_args.args[1], "invalid_operation")
+        action["credential_id"] = replacement["id"]
         api.ws_enrollment_change(self.hass, conn, {**action, "operation": "ready"})
         self.send(action="unlock", action_source_name="rfid", action_user=replacement["slot"])
         self.assertEqual(self.hass.bus.async_fire.call_args.args[1]["profile_name"], "Bobi")
@@ -610,18 +608,77 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         conn = Mock()
         request = {"id": 1, "profile_id": "b", "entry_id": "home", "method": "rfid", "tag_id": "two"}
         await api.ws_enroll(self.hass, conn, request)
-        self.assertEqual(conn.send_error.call_args.args[1], "legacy_slot")
-        self.assertIn("100", conn.send_error.call_args.args[2])
-        self.assertIn("012", conn.send_error.call_args.args[2])
+        new = conn.send_result.call_args.args[1]
+        self.assertEqual((new["tag_id"], new["slot"]), ("two", 200))
+        self.assertEqual(self.entry.options["rfid_credentials"][0], grant)
         legacy = {**request, "entry_id": "back", "credential_id": "two"}
         api.ws_enrollment_change(self.hass, conn, {**legacy, "operation": "ready"})
-        self.assertEqual(conn.send_error.call_args.args[1], "legacy_slot")
-        self.assertEqual(json.dumps([e.options for e in self.entries]), original)
-        api.ws_enrollment_change(self.hass, conn, {**legacy, "operation": "release", "confirm_slot_empty": True})
-        await api.ws_enroll(self.hass, conn, request)
-        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 12)
-        await api.ws_rfid_link(self.hass, conn, {**request, "slot": 101, "label": "Äldre klient", "confirm_registered": True})
-        self.assertEqual(conn.send_error.call_args.args[1], "wrong_slot")
+        self.assertEqual(conn.send_result.call_args.args[1]["slot"], 100)
+        conn.send_error.assert_not_called()
+        self.entry.options["other_credential_slots"] = {"rfid": [101], "fingerprintsensor": [102]}
+        manual = {**request, "label": "Äldre klient", "confirm_registered": True}
+        await api.ws_rfid_link(self.hass, conn, {**manual, "slot": 101})
+        self.assertTrue(conn.send_result.call_args.args[1]["linked"])
+        self.assertEqual(self.entry.options["other_credential_slots"]["rfid"], [])
+        for used in [12, 100, 101, 102, new["slot"]]:
+            await api.ws_rfid_link(self.hass, conn, {**manual, "slot": used})
+            self.assertEqual(conn.send_error.call_args.args[1], "slot_already_linked")
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_existing_fingerprint_reservation_on_own_pin_gets_new_guide(self):
+        api, conn = self.app.websocket_api, Mock()
+        verified = self.entry.options["fingerprint_credentials"][0]
+        old = {"id": "old", "profile_id": "b", "slot": 12, "state": "reserved", "label": "Pekfinger"}
+        self.entry.options["fingerprint_credentials"].append(old)
+        self.entry.options["managed_slots"]["12"] = "b"
+        def fingers():
+            return next(p["fingerprints"] for p in api._status(self.hass, self.entry)["profiles"] if p["id"] == "b")
+        self.assertTrue(fingers()[1]["slot_conflict"])
+        change = {"id": 1, "entry_id": "home", "method": "fingerprintsensor", "credential_id": "old"}
+        api.ws_enrollment_change(self.hass, conn, {**change, "operation": "ready"})
+        self.assertEqual(conn.send_error.call_args.args[1], "slot_conflict")
+        api.ws_enrollment_change(self.hass, conn, {**change, "operation": "reassign"})
+        self.assertEqual(conn.send_error.call_args.args[1], "confirmation_required")
+        self.assertEqual(self.entry.options["fingerprint_credentials"], [verified, old])
+        api.ws_enrollment_change(self.hass, conn, {**change, "operation": "reassign", "confirm_slot_empty": True})
+        new = conn.send_result.call_args.args[1]
+        self.assertEqual(new["slot"], 51)
+        self.assertFalse(fingers()[1]["slot_conflict"])
+        self.assertEqual(self.entry.options["fingerprint_credentials"], [verified, new])
+        self.assertEqual(self.entry.options["managed_slots"]["12"], "b")
+        api.ws_enrollment_change(self.hass, conn, {**change, "credential_id": new["id"], "operation": "ready"})
+        self.send(action="unlock", action_source_name="keypad", action_user=12)
+        self.assertEqual(fingers()[1]["state"], "awaiting_unlock")
+        self.send(action="unlock", action_source_name="fingerprintsensor", action_user=51)
+        self.assertEqual(fingers()[1]["state"], "verified")
+        self.assertEqual(self.hass.bus.async_fire.call_args.args[1]["profile_id"], "b")
+        self.app.mqtt.async_publish.assert_not_awaited()
+
+    async def test_concurrent_reservations_consider_other_doors_and_unassigned_pin_ids(self):
+        api = self.app.websocket_api
+        other = SimpleNamespace(entry_id="back", data={}, options={
+            "rfid_credentials": [{"id":"t", "profile_id":"a", "slot":51, "state":"reserved"}],
+            "other_credential_slots": {"keypad": [52, 200]}, "test_slots": [3]})
+        self.entries.append(other)
+        api.people(self.hass)["c"] = {"id":"c", "name":"C", "user_id":53}
+        base = {"id": 1, "profile_id": "b", "entry_id": "home", "label": "Vänster"}
+        async def reserve(method, request_id):
+            conn = Mock()
+            await api.ws_enroll(self.hass, conn, {**base, "method": method, "request_id": request_id})
+            conn.send_error.assert_not_called()
+            return conn.send_result.call_args.args[1]
+        first, retry, second, tag = await asyncio.gather(reserve("fingerprintsensor", "a" * 32),
+            reserve("fingerprintsensor", "a" * 32), reserve("fingerprintsensor", "b" * 32), reserve("rfid", "c" * 32))
+        self.assertEqual(first, retry)
+        self.assertEqual({first["slot"], second["slot"]}, {54, 55})
+        self.assertEqual(tag["slot"], 201)
+        local = {**base, "entry_id": "home", "confirm_registered": True, "slot": 4}
+        conn = Mock()
+        await api.ws_rfid_link(self.hass, conn, local)
+        conn.send_error.assert_not_called()
+        self.assertEqual(await self.app.submit(self.hass, self.entry, 4, "add", "4321"), "slot_taken")
+        await api.ws_profile_save(self.hass, conn, {"id": 1, "name": "Ny", "category": "family"})
+        self.assertEqual(conn.send_result.call_args.args[1]["user_id"], 5)
         self.app.mqtt.async_publish.assert_not_awaited()
 
     async def test_migration_preserves_different_legacy_slots_and_refuses_conflicts(self):
@@ -687,7 +744,7 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
         tag = conn.send_result.call_args.args[1]
         profile = next(p for p in api._status(self.hass, self.entry)["profiles"] if p["id"] == "b")
         self.assertFalse(profile["pin_assigned"])
-        self.assertEqual(tag["slot"], 12)
+        self.assertNotEqual(tag["slot"], 12)
         await api.ws_pin_submit(self.hass, conn, {**msg, "operation":"add", "confirm":True, "pin":"4321"})
         self.assertEqual(conn.send_error.call_args.args[1], "slot_taken")
         api.ws_enrollment_change(self.hass, conn, {**msg, "credential_id":tag["id"], "operation":"release", "confirm_slot_empty":True})

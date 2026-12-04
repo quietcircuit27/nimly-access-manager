@@ -15,8 +15,9 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from .const import DOMAIN, SIGNAL_UPDATE
 from .devices import supports_pin
 from .pin_inventory import drop_empty_note, put_empty_note
-from .people import PersonError, credential_target, reserved, with_access
+from .people import PersonError, credential_target, other_door_slots, reserved_person_ids, with_access
 from .profile_cleanup import finish_profile_removal
+from .slot_allocator import MAX_MANAGED_PIN_SLOT, credential_claims
 
 TIMEOUT_SECONDS = 45
 MANUAL_RECONCILE_DELAY_SECONDS = 120
@@ -45,7 +46,7 @@ def validate_target(runtime, slot: int, pin: str | None, kind: str) -> str | Non
     if not meta.get("ieee_address") or not supports_pin(meta):
         return "unsupported"
     min_slot = 3 if meta.get("model_id") == "NimlyCode" else 1
-    if type(slot) is not int or not min_slot <= slot <= 50:
+    if type(slot) is not int or not min_slot <= slot <= MAX_MANAGED_PIN_SLOT:
         return "invalid_slot"
     count = lock["telemetry"].get("num_pin_users")
     if isinstance(count, int) and count > 0 and slot > count:
@@ -111,8 +112,13 @@ async def submit(hass, entry, slot: int, kind: str, pin: str | None = None, prof
     if intent and not (kind == "delete" and profile_id == intent["profile_id"] and slot == intent["slot"]):
         return "deletion_pending"
     options = entry.options
-    if profile_id is None and (reserved(hass, slot) or any(r["slot"] == slot for r in options.get("door_access", []))):
+    if profile_id is None and (slot in reserved_person_ids(hass) or any(r["slot"] == slot for r in options.get("door_access", []))):
         return "slot_taken"
+    if kind == "add" and (profile_id is None or options.get("managed_slots", {}).get(str(slot)) != profile_id):
+        if slot in credential_claims(options):
+            return "slot_taken"
+        if profile_id is None and slot in other_door_slots(hass, entry)[0]:
+            return "slot_taken"
     error = validate_target(runtime, slot, pin, kind)
     if profile_id is not None:
         try:
@@ -196,7 +202,7 @@ def resolve_uncertain(hass, entry, *, success: bool) -> str | None:
     options.pop("pin_inflight", None)
     options["managed_slots"] = managed
     options["test_slots"] = sorted(slots)
-    if success and profile_id:
+    if success and (profile_id or kind == "delete"):
         options = put_empty_note(options, slot, profile_id, "manual" if kind == "delete" else "")
     intent = options.get("profile_delete_intent") or {}
     if kind == "delete" and intent.get("profile_id") == profile_id and intent.get("slot") == slot:

@@ -23,7 +23,7 @@ from .safe_data import filter_state
 from .events import HISTORY_LIMIT, append_unlock, normalized_event
 from .enrollment import observe_unlock
 from .profiles import with_identity
-from .people import DIRECTORY, setup_people, options_for_display, people
+from .people import DIRECTORY, setup_people, options_for_display, people, reserved_person_ids
 from .pin_ops import acknowledge
 from .profile_cleanup import finish_profile_removal
 from .pin_inventory import put_empty_note
@@ -53,7 +53,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b13",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b14",
         require_admin=True,
     )
     return True
@@ -134,6 +134,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             new_options["managed_slots"] = managed
             if acknowledged is not None:
                 new_options = put_empty_note(new_options, acknowledged[1], acknowledged[0], "ack" if acknowledged[2] == "delete" else "")
+            elif receipt[0] == "delete":
+                new_options = put_empty_note(new_options, receipt[1], None, "ack")
             if acknowledged is not None and acknowledged[2] == "delete":
                 new_options = finish_profile_removal(new_options, acknowledged[0], acknowledged[1])
             job = dict(new_options.get("expiry_job") or {})
@@ -166,7 +168,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Read-only observation of a tag unlock; not a tag UID, no identity assumption.
             state["last_rfid_event"] = {"slot": event["user_slot"], "at": datetime.now(timezone.utc).isoformat()}
             async_dispatcher_send(hass, f"{SIGNAL_UPDATE}_{entry.entry_id}")
-        updated = observe_unlock(entry.options, event, expected_lock_id=event_lock_id)
+        updated = observe_unlock(entry.options, event, expected_lock_id=event_lock_id,
+                                 person_ids=reserved_person_ids(hass))
         if updated is not None:
             hass.config_entries.async_update_entry(entry, options=updated)
         event = with_identity(event, options_for_display(hass, entry))

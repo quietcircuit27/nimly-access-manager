@@ -14,8 +14,9 @@ from .notifications import notification_service
 from .events import HISTORY_LIMIT, history_for_display
 from .pin_ops import get_runtime, submit, resolve_uncertain, verification_wait
 from .slot_allocator import SLOT_RANGES
-from .people import (DIRECTORY, PersonError, credential_target, door_profiles, import_door_tags,
-                     options_for_display, people, remove_person, remove_tag, save_person, save_tag, with_access)
+from .people import (DIRECTORY, PersonError, credential_target, door_profiles, door_slot_claims,
+                     import_door_tags, options_for_display, other_door_slots, people, remove_person,
+                     remove_tag, reserved_person_ids, save_person, save_tag, with_access)
 from .profiles import managed_status
 from .profile_cleanup import remove_door_access
 from .pin_inventory import pin_inventory_state, put_empty_note
@@ -57,6 +58,11 @@ def _status(hass, entry):
                         if not e.data.get("discovery_only") and base_topic(e) == base_topic(entry)}
     external = {key: door for key, door in entry.data.get("external_locks", {}).items()
                 if door["name"].casefold() not in configured_names}
+    claims = door_slot_claims(hass, entry)
+
+    def credential_status(row):
+        return {**row, "slot_conflict": row["state"] in enrollment.PENDING and claims[row["slot"]] > 1}
+
     return {
         "lock_name": lock_name(entry) if not entry.data.get("discovery_only") else "",
         "lock_id": lock_id(entry) if not entry.data.get("discovery_only") else None,
@@ -100,7 +106,10 @@ def _status(hass, entry):
         "profile_delete_intent": entry.options.get("profile_delete_intent"),
         "expiry_diagnostics": entry.options.get("expiry_diagnostics", []),
         "slot_ranges": {category: [min(slots), max(slots)] for category, slots in SLOT_RANGES.items()},
-        "profiles": [{**p, "external_access": [key for key in _external_access(entry, p["id"]) if key in external], "fingerprints": [r for r in enrollment.held(entry.options, "fingerprintsensor") if r["profile_id"] == p["id"]], "rfid_tags": [dict(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]], "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
+        "profiles": [{**p, "external_access": [key for key in _external_access(entry, p["id"]) if key in external],
+                      "fingerprints": [credential_status(r) for r in enrollment.held(entry.options, "fingerprintsensor") if r["profile_id"] == p["id"]],
+                      "rfid_tags": [credential_status(r) for r in credentials(entry.options) if r.get("profile_id") == p["id"]],
+                      "schedule": entry.options.get("schedules", {}).get(p["id"], {"mode":"permanent"}),
                       "schedule_preview": preview(entry.options.get("schedules", {}).get(p["id"])),
                       "pin_status": managed_status(entry.options, p),
                       "pin_inventory_state": pin_inventory_state(entry.options, p),
@@ -656,6 +665,7 @@ async def ws_tag_remove(hass, connection, msg):
     vol.Required("profile_id"): str,
     vol.Optional("label"): vol.All(str, str.strip, vol.Length(min=1, max=60)),
     vol.Optional("tag_id"): str,
+    vol.Optional("request_id"): vol.All(str, vol.Match(r"^[0-9a-f]{32}$")),
 })
 @websocket_api.async_response
 async def ws_enroll(hass, connection, msg):
@@ -683,22 +693,21 @@ async def ws_enroll(hass, connection, msg):
             if msg["method"] != "rfid" or tag is None:
                 connection.send_error(msg["id"], "unknown_tag", "Välj en bricka som tillhör användaren.")
                 return
-            for other in hass.config_entries.async_entries(DOMAIN):
-                for existing in enrollment.held(other.options, "rfid"):
-                    if (existing["profile_id"] == profile["id"] and enrollment.tag_id_for(existing) == tag_id
-                            and existing["slot"] != profile["user_id"]):
-                        connection.send_error(msg["id"], "legacy_slot",
-                            f"Brickan har plats {existing['slot']:03} på {lock_name(other)}. "
-                            f"Hantera den äldre registreringen innan du använder RFID-plats {profile['user_id']:03}.")
-                        return
             label = tag["label"]
         if not label:
             connection.send_error(msg["id"], "missing_label", "Ange ett namn.")
             return
+        shared_tag = (profile["id"], tag_id) if tag_id is not None else None
+        other_slots, preferred = other_door_slots(hass, entry, shared_tag)
         try:
             options, row = enrollment.reserve(with_access(entry.options, profile), msg["method"], profile, label,
-                                              min_slot=3 if model == "NimlyCode" else 1, tag_id=tag_id)
-        except ValueError as exc:
+                                              min_slot=3 if model == "NimlyCode" else 1, tag_id=tag_id,
+                                              request_id=msg.get("request_id"), claims=door_slot_claims(hass, entry),
+                                              other_slots=other_slots, preferred=preferred)
+        except enrollment.SlotConflict as exc:
+            connection.send_error(msg["id"], "slot_conflict", str(exc))
+            return
+        except enrollment.NoFreeSlot as exc:
             connection.send_error(msg["id"], "no_free_slot", str(exc))
             return
         hass.config_entries.async_update_entry(entry, options=options)
@@ -714,7 +723,7 @@ async def ws_enroll(hass, connection, msg):
     vol.Required("type"): "nimly_access_manager/enrollment_change",
     vol.Required("method"): vol.In(list(enrollment.REGISTER)),
     vol.Required("credential_id"): str,
-    vol.Required("operation"): vol.In(["ready", "release", "occupied", "resume", "cancel"]),
+    vol.Required("operation"): vol.In(["ready", "release", "occupied", "reassign", "resume", "cancel"]),
     vol.Optional("confirm_slot_empty"): vol.Equal(True),
 })
 def ws_enrollment_change(hass, connection, msg):
@@ -722,17 +731,25 @@ def ws_enrollment_change(hass, connection, msg):
     if not entry or entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
         connection.send_error(msg["id"], "unavailable", "Accessregistret är upptaget.")
         return
-    if msg["operation"] in ("release", "resume") and not msg.get("confirm_slot_empty"):
-        connection.send_error(msg["id"], "confirmation_required", "Bekräfta att platsen är tom på låset.")
+    operation, method = msg["operation"], msg["method"]
+    if operation in ("release", "resume", "reassign") and not msg.get("confirm_slot_empty"):
+        connection.send_error(msg["id"], "confirmation_required", "Bekräfta kontrollen vid dörren.")
         return
-    if msg["method"] == "rfid" and msg["operation"] in ("ready", "occupied", "resume"):
-        row = next((r for r in enrollment.held(entry.options, "rfid") if r["id"] == msg["credential_id"]), None)
-        if row and row["slot"] != people(hass).get(row["profile_id"], {}).get("user_id"):
-            connection.send_error(msg["id"], "legacy_slot", "Hantera brickans äldre plats på låset innan du fortsätter.")
-            return
+    row = next((r for r in enrollment.held(entry.options, method) if r["id"] == msg["credential_id"]), None)
+    shared_tag = (row["profile_id"], enrollment.tag_id_for(row)) if row and method == "rfid" else None
+    other_slots, preferred = other_door_slots(hass, entry, shared_tag)
+    runtime = get_runtime(hass, entry) or {}
+    model = runtime.get("lock", {}).get("metadata", {}).get("model_id") or entry.data.get("model_id")
     try:
-        options, row = enrollment.change(entry.options, msg["method"], msg["credential_id"], msg["operation"],
-                                         code_model=entry.data.get("model_id") == "NimlyCode")
+        options, row = enrollment.change(entry.options, method, msg["credential_id"], operation,
+                                         min_slot=3 if model == "NimlyCode" else 1, claims=door_slot_claims(hass, entry),
+                                         other_slots=other_slots, preferred=preferred)
+    except enrollment.SlotConflict as exc:
+        connection.send_error(msg["id"], "slot_conflict", str(exc))
+        return
+    except enrollment.NoFreeSlot as exc:
+        connection.send_error(msg["id"], "no_free_slot", str(exc))
+        return
     except ValueError as exc:
         connection.send_error(msg["id"], "invalid_operation", str(exc))
         return
@@ -761,15 +778,16 @@ async def ws_rfid_link(hass, connection, msg):
         if entry.options.get("profile_delete_intent") or entry.options.get("rfid_operation"):
             connection.send_error(msg["id"], "operation_active", "Finish current operation first")
             return
-        if msg["slot"] != profile["user_id"]:
-            connection.send_error(msg["id"], "wrong_slot", f"Användarens fasta RFID-plats är {profile['user_id']:03}.")
-            return
-        if entry.data.get("model_id") == "NimlyCode" and msg["slot"] < 3:
+        runtime = get_runtime(hass, entry) or {}
+        model = runtime.get("lock", {}).get("metadata", {}).get("model_id") or entry.data.get("model_id")
+        if model == "NimlyCode" and msg["slot"] < 3:
             connection.send_error(msg["id"], "invalid_slot", "Användarbrickor på Nimly Code börjar på plats 003.")
             return
-        opts, error = link_rfid(with_access(entry.options, profile), msg["profile_id"], msg["slot"], msg["label"].strip())
+        used, _ = other_door_slots(hass, entry)
+        opts, error = link_rfid(with_access(entry.options, profile), msg["profile_id"], msg["slot"], msg["label"].strip(),
+                                runtime=runtime, unavailable=used | reserved_person_ids(hass))
         if error:
-            connection.send_error(msg["id"], error, error)
+            connection.send_error(msg["id"], error, "Platsen är ogiltig eller används redan av en annan behörighet.")
             return
         hass.config_entries.async_update_entry(entry, options=opts)
         await import_door_tags(hass, entry)

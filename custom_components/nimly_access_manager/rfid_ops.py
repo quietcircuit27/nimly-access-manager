@@ -8,18 +8,21 @@ from time import time
 from uuid import uuid4
 from homeassistant.components import mqtt
 
+from .slot_allocator import LIMIT, forget_observed_slot, slot_claims
+
 MIN_VERIFY_SECONDS = 120
-MAX_RFID_SLOT = 999
 
 
 def credentials(options):
     return list(options.get("rfid_credentials", []))
 
 
-def link(options, profile_id, slot, label):
-    if type(slot) is not int or not 1 <= slot <= MAX_RFID_SLOT:
+def link(options, profile_id, slot, label, *, runtime=None, unavailable=()):
+    if type(slot) is not int or not 1 <= slot <= LIMIT["rfid"]:
         return None, "invalid_slot"
-    if any(r.get("slot") == slot and r.get("state") != "revoked" for r in credentials(options)):
+    # The administrator has confirmed this existing RFID registration at the door.
+    options = forget_observed_slot(options, "rfid", slot)
+    if slot in unavailable or slot in slot_claims(options, runtime):
         return None, "slot_already_linked"
     item = {"id": uuid4().hex, "profile_id": profile_id, "slot": slot, "label": label,
             "state": "linked_unverified", "added_at": time()}
@@ -90,8 +93,5 @@ def resolve(options, success, now=None):
     updated = {**options, "rfid_credentials": creds}
     updated.pop("rfid_operation", None)
     if success:
-        other = dict(updated.get("other_credential_slots", {}))
-        if op["slot"] in other.get("rfid", []):
-            other["rfid"] = [slot for slot in other["rfid"] if slot != op["slot"]]
-            updated["other_credential_slots"] = other
+        updated = forget_observed_slot(updated, "rfid", op["slot"])
     return updated, None
