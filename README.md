@@ -26,7 +26,7 @@ Once installed through HACS, future versions can be installed from the HACS upda
 
 ## Version
 
-Current packaged version: **1.0.0b14**
+Current packaged version: **1.0.0b15**
 
 ## Adding locks
 
@@ -111,6 +111,15 @@ Open **Nimly Access → Händelselogg** to expand the last 200 observed unlocks 
 Each row shows the reception time in Home Assistant's time zone, the profile name at
 that time, the door, the method and the reported user slot. Use the person filter to see one
 user's unlocks. History survives restarts and upgrades.
+
+On **Nimly Code** only, the log shows unlocks reported as `unattributed` as
+**Vred inifrån**, without assigning a person. Choose **Visa → Vred inifrån** to
+see these separately from unknown users. This also applies to saved history.
+For a notification, open the gear on that door and choose a recipient under
+**Notis vid upplåsning med vredet inifrån**. This is off by default and requires
+neither a door sensor nor a user profile. Code Pro and unidentified PINs are
+not treated as thumbturn unlocks.
+
 For a PIN unlock, the log looks up the door's assigned PIN slot first. If the
 lock has yet to confirm programming, the name is labelled **Tilldelad PIN-plats ·
 ej kvitterad**. On a door without a PIN assignment, a matching central user ID

@@ -21,11 +21,18 @@ def append_unlock(history: list, event: dict, at: str, options: dict, directory:
     return [{"at": at, **row}, *history[:HISTORY_LIMIT - 1]]
 
 
-def history_for_display(history, options, directory):
-    """Show today's mapping separately on older PIN rows missing an identity snapshot."""
+def is_thumbturn_unlock(model, method):
+    # Code Pro reports unattributed events too, but has no inside thumbturn.
+    return model == "NimlyCode" and method == "unattributed"
+
+
+def history_for_display(history, options, directory, model):
+    """Resolve the door's unlock method and current PIN references without changing saved rows."""
     rows = []
     for row in history:
-        if row.get("method") == "keypad" and not row.get("profile_id") and "pin_reference" not in row:
+        if is_thumbturn_unlock(model, row.get("method")):
+            row = {**row, "method": "thumbturn"}
+        elif row.get("method") == "keypad" and not row.get("profile_id") and "pin_reference" not in row:
             current = pin_slot_reference(row.get("user_slot"), options, directory)
             if current:
                 row = {**row, "current_pin_reference": current}

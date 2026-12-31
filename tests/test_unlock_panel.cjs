@@ -409,6 +409,50 @@ test('selecting a sensor, enabling a reminder and disconnecting use the chosen d
   assert.equal(command.target, '');
 });
 
+test('a Code thumbturn recipient is independent of the contact and absent on Code Pro', () => {
+  const {panel} = setup();
+  const front = {...panel.data, model:'NimlyCodePRO', thumbturn_notify_target:null};
+  const back = {...panel.data, entry_id:'back', model:'NimlyCode', thumbturn_notify_target:'notify.mobile_app_phone'};
+  panel.overview = {doors:[front, back]};
+  const edits = [front, back].map(door => ({dataset:{editContact:door.entry_id}}));
+  const handlers = {};
+  panel.shadowRoot = {
+    querySelectorAll: selector => selector === '[data-edit-contact]' ? edits : [],
+    querySelector: selector => ['#thumbturn-target','[data-contact-form]'].includes(selector)
+      ? {addEventListener:(_event, fn) => { handlers[selector] = fn; }} : null
+  };
+  let saved;
+  panel.run = msg => { saved = msg; };
+  panel.bindEvents();
+  edits[0].onclick();
+  assert.doesNotMatch(panel.renderDialog(), /thumbturn-target/);
+  edits[1].onclick();
+  assert.match(panel.renderDialog(), /Notis vid upplåsning med vredet inifrån.*value="notify.mobile_app_phone" selected/);
+  handlers['#thumbturn-target']({target:{value:''}});
+  handlers['[data-contact-form]']({preventDefault() {}});
+  assert.equal(saved.entry_id, 'back');
+  assert.equal(saved.thumbturn_notify_target, '');
+  assert.equal(saved.entity_id, '');
+});
+
+test('inside thumbturns are separate from unidentified PINs and Code Pro events', () => {
+  const {panel} = setup();
+  const row = {at:'2026-12-01T10:00:00Z', profile_id:null, user_slot:null};
+  panel.overview = {doors:[
+    {...panel.data, lock_name:'Groventré', unlock_history:[{...row,method:'thumbturn'}, {...row,method:'keypad',user_slot:4}]},
+    {...panel.data, lock_name:'Huvudentré', unlock_history:[{...row,method:'unattributed'}]}
+  ]};
+  panel.historyPerson = 'thumbturn';
+  const thumbturns = panel.renderHistory();
+  assert.match(thumbturns, /<td>–<\/td><td>Groventré<\/td><td>Vred inifrån<\/td><td>–<\/td>/);
+  assert.doesNotMatch(thumbturns, /Okänd användare|Huvudentré|<td>PIN/);
+  panel.historyPerson = 'unknown';
+  const unknown = panel.renderHistory();
+  assert.match(unknown, /<td>Okänd användare<\/td><td>Groventré<\/td><td>PIN/);
+  assert.match(unknown, /<td>Okänd användare<\/td><td>Huvudentré<\/td><td>Ej identifierad/);
+  assert.doesNotMatch(unknown, /<td>Vred inifrån/);
+});
+
 test('history filter preserves historical identities, escapes names and renders local time', () => {
   const {panel} = setup();
   panel.data.unlock_history = [

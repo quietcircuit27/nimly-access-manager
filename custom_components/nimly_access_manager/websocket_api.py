@@ -52,6 +52,7 @@ def _status(hass, entry):
     runtime = get_runtime(hass, entry)
     lock = runtime.get("lock", {}) if runtime else {}
     metadata = lock.get("metadata", {})
+    model = metadata.get("model_id") or entry.data.get("model_id")
     telemetry = lock.get("telemetry", {})
     # Hide superseded Connect notes in the view. A name match never grants access.
     configured_names = {lock_name(e).casefold() for e in hass.config_entries.async_entries(DOMAIN)
@@ -72,7 +73,7 @@ def _status(hass, entry):
         "present": entry.data.get("ieee_address") in (runtime or {}).get("inventory", {}),
         **discovery_status(hass, entry),
         "entry_id": entry.entry_id,
-        "unlock_history": history_for_display(runtime["unlock_history"], entry.options, people(hass))
+        "unlock_history": history_for_display(runtime["unlock_history"], entry.options, people(hass), model)
                           if runtime and "unlock_history" in runtime else None,
         "history_limit": HISTORY_LIMIT,
         "locks": [
@@ -82,14 +83,14 @@ def _status(hass, entry):
                 "management": "managed",
                 "provider": "Zigbee2MQTT",
                 "controllable": supports_pin(metadata),
-                "model": metadata.get("model_id") or entry.data.get("model_id"),
+                "model": model,
                 "battery": telemetry.get("battery"),
                 "linkquality": telemetry.get("linkquality"),
                 "lock_state": telemetry.get("lock_state"),
             },
             *external.values(),
         ] if not entry.data.get("discovery_only") else [],
-        "model": metadata.get("model_id") or entry.data.get("model_id"),
+        "model": model,
         "supported": bool(metadata.get("supported")),
         "supports_pin": supports_pin(metadata),
         "battery": telemetry.get("battery"),
@@ -97,6 +98,7 @@ def _status(hass, entry):
         "lock_state": telemetry.get("lock_state"),
         "lock_summary": lock_summary(telemetry),
         "door_contact": entry.options.get("door_contact", {}),
+        "thumbturn_notify_target": entry.options.get("thumbturn_notify_target", "") if model == "NimlyCode" else None,
         "pin_status": runtime.get("pin_status", {"state":"unavailable"}) if runtime else {"state":"unavailable"},
         "last_rfid_event": runtime.get("last_rfid_event") if runtime else None,
         "rfid_operation": entry.options.get("rfid_operation"),
@@ -225,6 +227,7 @@ async def ws_person_remove(hass, connection, msg):
     vol.Required("entry_id"): str,
     vol.Required("entity_id"): str,
     vol.Optional("mqtt_link_device_id"): str,
+    vol.Optional("thumbturn_notify_target"): str,
     vol.Required("target"): str,
     vol.Required("delay_minutes"): vol.All(int, vol.Range(min=1, max=1440)),
 })
@@ -247,6 +250,18 @@ def ws_door_contact(hass, connection, msg):
         return
     config = {"entity_id": entity_id, "target": target, "delay_minutes": msg["delay_minutes"]} if entity_id else {}
     options = dict(entry.options)
+    if "thumbturn_notify_target" in msg:
+        recipient = msg["thumbturn_notify_target"]
+        if recipient:
+            if entry.data.get("model_id") != "NimlyCode":
+                connection.send_error(msg["id"], "unsupported", "Notis för vredet kräver Nimly Code.")
+                return
+            if recipient != options.get("thumbturn_notify_target") and not notification_service(hass, recipient):
+                connection.send_error(msg["id"], "invalid_target", "Välj en tillgänglig notismottagare för vredet.")
+                return
+            options["thumbturn_notify_target"] = recipient
+        else:
+            options.pop("thumbturn_notify_target", None)
     if "mqtt_link_device_id" in msg and msg["mqtt_link_device_id"] != options.get("mqtt_link_device_id", ""):
         device_id = msg["mqtt_link_device_id"]
         if device_id and not is_mqtt_lock_device(hass, device_id):

@@ -3,7 +3,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 from .devices import lock_name
-from .notifications import notification_service
+from .notifications import async_send_notification
 
 
 def lock_summary(telemetry):
@@ -64,14 +64,8 @@ class DoorReminder:
                 name = lock_name(self.entry)
                 duration = "1 minut" if minutes == 1 else f"{minutes} minuter"
                 summary = lock_summary(self.runtime["lock"]["telemetry"])
-                service = notification_service(self.hass, config["target"])
-                if service:
-                    data = {"message": f"{name} har stått öppen i {duration}. {summary}."}
-                    if service == ("notify", "send_message"):
-                        data["entity_id"] = config["target"]
-                    else:
-                        data["title"] = f"{name} är öppen"
-                    await self.hass.services.async_call(*service, data, blocking=True)
+                await async_send_notification(self.hass, config["target"], f"{name} är öppen",
+                                              f"{name} har stått öppen i {duration}. {summary}.")
 
             cancel = async_call_later(self.hass, minutes * 60, remind)
             self.cancel_timer = cancel

@@ -15,3 +15,16 @@ def notification_service(hass, target):
     if hass.services.has_service(domain, service):
         return (domain, service)
     return None
+
+
+async def async_send_notification(hass, target, title, message):
+    """Send a door notification to a configured service or notify entity."""
+    service = notification_service(hass, target)
+    if not service:
+        return
+    data = {"message": message}
+    if service == ("notify", "send_message"):
+        data["entity_id"] = target
+    else:
+        data["title"] = title
+    await hass.services.async_call(*service, data, blocking=True)
