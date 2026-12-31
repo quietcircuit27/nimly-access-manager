@@ -264,6 +264,60 @@ class UnlockTests(unittest.IsolatedAsyncioTestCase):
             self.hass.services.async_call.reset_mock()
             self.configure_contact(sensor, "").send_result.assert_called_once()
 
+    async def test_code_thumbturn_is_not_a_person_or_a_code_pro_unlock(self):
+        family = "notify.familjens_telefoner"
+        self.hass.states = SimpleNamespace(get={family: SimpleNamespace(state="unknown")}.get)
+        self.hass.services = Mock(async_call=AsyncMock(), has_service=lambda d, s: (d, s) == ("notify", "send_message"))
+        back = {**self.front, "model_id": "NimlyCode", "friendly_name": "Groventré",
+                "ieee_address": "0x00000000000000bb"}
+        entry = SimpleNamespace(domain=self.app.DOMAIN, entry_id="back", data=back, async_on_unload=Mock(), options={})
+        self.entries.append(entry)
+        await self.app.async_setup_entry(self.hass, entry)
+        self.subscription("bridge/devices")(SimpleNamespace(payload=json.dumps([self.front, back])))
+        await asyncio.sleep(0)
+        receive = self.subscription("Groventré")
+
+        def report(method, action="unlock", retained=False):
+            receive(SimpleNamespace(retain=retained, payload=json.dumps({
+                "action": action, "action_source_name": method, "action_user": 11,
+            })))
+
+        status = self.app.websocket_api._status
+        report("unattributed")
+        self.send(action="unlock", action_source_name="unattributed", action_user=11)
+        await asyncio.sleep(0)
+        self.hass.services.async_call.assert_not_awaited()
+        self.assertEqual(status(self.hass, entry)["unlock_history"][0]["method"], "thumbturn")
+        self.assertEqual(self.hass.data[self.app.DOMAIN]["back"]["unlock_history"][0]["method"], "unattributed")
+        self.assertEqual(status(self.hass, self.entry)["unlock_history"][0]["method"], "unattributed")
+        self.assertIsNone(status(self.hass, self.entry)["thumbturn_notify_target"])
+        self.configure_contact("", "", thumbturn_notify_target=family).send_error.assert_called_once()
+        self.configure_contact("", "", entry_id="back", thumbturn_notify_target="notify.send_message").send_error.assert_called_once()
+        self.configure_contact("", "", entry_id="back", thumbturn_notify_target=family).send_result.assert_called_once()
+        self.configure_contact("", "", entry_id="back").send_result.assert_called_once()
+        self.assertEqual(status(self.hass, entry)["thumbturn_notify_target"], family)
+        report("unattributed", action="lock")
+        report("unattributed", retained=True)
+        for method in ("keypad", "unknown", "rfid", "self", "zigbee"):
+            report(method)
+        await asyncio.sleep(0)
+        self.hass.services.async_call.assert_not_awaited()
+        report("unattributed")
+        report("unattributed")
+        await asyncio.sleep(0)
+        self.hass.services.async_call.assert_awaited_once_with("notify", "send_message", {
+            "entity_id": family, "message": "Groventré låstes upp inifrån med vredet.",
+        }, blocking=True)
+        event = self.hass.bus.async_fire.call_args.args[1]
+        self.assertNotIn("profile_id", event)
+        self.assertNotIn("notify_target", event)
+        self.assertIsNone(event["user_slot"])
+        self.configure_contact("", "", entry_id="back", thumbturn_notify_target="").send_result.assert_called_once()
+        report("self", action="lock")
+        report("unattributed")
+        await asyncio.sleep(0)
+        self.assertEqual(self.hass.services.async_call.await_count, 1)
+
     async def test_persons_family_recipient_applies_on_existing_and_new_doors(self):
         family = "notify.familjens_telefoner"
         services = set()

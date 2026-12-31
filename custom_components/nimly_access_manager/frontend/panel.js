@@ -55,7 +55,7 @@ const persistentTarget = 'persistent_notification.create';
 const familyTarget = 'notify.familjens_telefoner';
 const mobileTarget = /^notify\.mobile_app_[a-z0-9_]+$/;
 const unlockMethods = {keypad:'PIN', rfid:'RFID-bricka', fingerprintsensor:'Fingeravtryck',
-  zigbee:'Zigbee', self:'Låset', unattributed:'Ej identifierad', unknown:'Okänd'};
+  zigbee:'Zigbee', self:'Låset', thumbturn:'Vred inifrån', unattributed:'Ej identifierad', unknown:'Okänd'};
 const doorLockWarnings = {unlock:'Upplåst', unlocked:'Upplåst', not_fully_locked:'Inte helt låst', jammed:'Låset har fastnat'};
 const lastPinFilterHint = 'Öppna låsets inställningar i Zigbee2MQTT. Lägg till ^last_used_pin_code$ under '
   + 'Filtered publish attributes (filtered_attributes) och spara. Då får Home Assistant nya statusmeddelanden '
@@ -401,6 +401,7 @@ class NimlyAccessPanel extends HTMLElement {
       const config = door.door_contact || {};
       this.dialog = {type:'doorContact', entryId:door.entry_id, name:door.lock_name,
         mqttDevice:door.mqtt_link_device_id || '',
+        thumbturnTarget:door.thumbturn_notify_target,
         sensor:config.entity_id || '', target:config.target || '', minutes:config.delay_minutes ?? 5};
       this.render();
     });
@@ -414,11 +415,13 @@ class NimlyAccessPanel extends HTMLElement {
       this.dialog.target = event.target.value;
       this.render();
     });
+    root.querySelector('#thumbturn-target')?.addEventListener('change', event => { this.dialog.thumbturnTarget = event.target.value; });
     root.querySelector('#door-delay')?.addEventListener('input', event => { this.dialog.minutes = event.target.value; });
     root.querySelector('[data-contact-form]')?.addEventListener('submit', event => {
       event.preventDefault();
-      const {entryId, mqttDevice, sensor, target, minutes} = this.dialog;
+      const {entryId, mqttDevice, sensor, target, minutes, thumbturnTarget} = this.dialog;
       this.run({type:'nimly_access_manager/door_contact', entry_id:entryId, entity_id:sensor,
+        ...(thumbturnTarget != null ? {thumbturn_notify_target:thumbturnTarget} : {}),
         mqtt_link_device_id:mqttDevice, target, delay_minutes:target ? Number(minutes) : 5});
     });
     root.querySelector('[data-act="refresh"]')?.addEventListener('click', () => this.refresh());
@@ -708,11 +711,18 @@ class NimlyAccessPanel extends HTMLElement {
       const name = row.profile_name ?? row.pin_reference?.name;
       if (id && name && !names.has(id)) names.set(id, name);
     }
-    if (this.historyPerson !== 'unknown' && !names.has(this.historyPerson)) this.historyPerson = '';
+    const hasThumbturn = history.some(row => row.method === 'thumbturn');
+    if (this.historyPerson !== 'unknown' && !(this.historyPerson === 'thumbturn' && hasThumbturn)
+        && !names.has(this.historyPerson)) this.historyPerson = '';
     const selected = this.historyPerson;
-    const matches = history.filter(row => !selected || (selected === 'unknown'
-      ? !row.profile_id : (row.profile_id ?? row.pin_reference?.id) === selected));
+    const matches = history.filter(row => {
+      if (!selected) return true;
+      if (row.method === 'thumbturn') return selected === 'thumbturn';
+      if (selected === 'unknown') return !row.profile_id;
+      return (row.profile_id ?? row.pin_reference?.id) === selected;
+    });
     const userCell = row => {
+      if (row.method === 'thumbturn') return '–';
       if (row.profile_name) return escapeHtml(row.profile_name);
       if (row.pin_reference) {
         const basis = row.pin_reference.source === 'door' ? 'Tilldelad PIN-plats · ej kvitterad'
@@ -729,7 +739,7 @@ class NimlyAccessPanel extends HTMLElement {
     const format = new Intl.DateTimeFormat('sv-SE', {timeZone, dateStyle:'short', timeStyle:'medium'});
     const option = (id, name) => `<option value="${escapeHtml(id)}" ${selected === id ? 'selected' : ''}>${escapeHtml(name)}</option>`;
     return `${heading}<div class="diagnostic-body"><div class="people-shell-head">
-      <label>Användare <select data-history-person>${option('', 'Alla')}${[...names].sort((a,b) => a[1].localeCompare(b[1],'sv')).map(([id,name]) => option(id,name)).join('')}${option('unknown','Okänd eller obekräftad')}</select></label></div>
+      <label>Visa <select data-history-person>${option('', 'Alla')}${[...names].sort((a,b) => a[1].localeCompare(b[1],'sv')).map(([id,name]) => option(id,name)).join('')}${hasThumbturn ? option('thumbturn', unlockMethods.thumbturn) : ''}${option('unknown','Okänd eller obekräftad')}</select></label></div>
       <p class="muted">De senaste ${escapeHtml(this.data.history_limit)} upplåsningarna på dina dörrar. Tid i ${escapeHtml(timeZone)}.</p>
       ${matches.length ? `<div class="diag-table-wrap"><table><thead><tr><th>Tid</th><th>Användare</th><th>Dörr</th><th>Metod</th><th>Plats</th></tr></thead>
       <tbody>${matches.slice(0, this.historyCount).map(row => `<tr><td><time datetime="${escapeHtml(row.at)}">${escapeHtml(format.format(new Date(row.at)))}</time></td><td>${userCell(row)}</td><td>${escapeHtml(row.door)}</td><td>${escapeHtml(unlockMethods[row.method] || 'Okänd')}</td><td>${escapeHtml(row.user_slot ?? '–')}</td></tr>`).join('')}</tbody></table></div>` : '<p>Inga registrerade upplåsningar för det här urvalet.</p>'}
@@ -779,6 +789,7 @@ class NimlyAccessPanel extends HTMLElement {
         ${d.sensor && !sensors.some(s => s.entity_id === d.sensor) ? `<option value="${escapeHtml(d.sensor)}" selected>${escapeHtml(d.sensor)} (otillgänglig)</option>` : ''}</select></label>
         ${d.sensor ? `<label>Påminnelse vid öppen dörr<select id="door-target" ${this.loading?'disabled':''}>${notificationOptions(this._hass, d.target)}</select></label>` : ''}
         ${d.sensor && d.target ? `<label>Påminn efter (minuter)<input id="door-delay" type="number" min="1" max="1440" step="1" required value="${escapeHtml(d.minutes)}" ${this.loading?'disabled':''}></label>` : ''}
+        ${d.thumbturnTarget != null ? `<label>Notis vid upplåsning med vredet inifrån<select id="thumbturn-target" ${this.loading?'disabled':''}>${notificationOptions(this._hass, d.thumbturnTarget)}</select></label>` : ''}
         <div class="actions"><button type="button" data-act="cancel" ${this.loading?'disabled':''}>Avbryt</button><button type="submit" class="primary" ${this.loading?'disabled':''}>Spara</button></div></form>`;
     }
     if (d.type === 'newTag') {
@@ -1163,7 +1174,7 @@ class NimlyAccessPanel extends HTMLElement {
       .door-tile strong{font-size:15px;line-height:1.3}
       .door-status{margin-top:4px;color:var(--secondary-text-color,#68727e);font-size:12px;line-height:1.4}
     </style><div class="wrap">
-      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b14</p></div><div class="header-actions">
+      <header><div><h1>Nimly Access Manager</h1><p class="muted">1.0.0b15</p></div><div class="header-actions">
         ${(d?.entry_id || doors.length) && !this.dialog ? `<button data-devices ${this.loading?'disabled':''}>Lägg till lås</button>` : ''}
         <button data-act="refresh">Uppdatera</button></div></header>
       ${this.error?`<p class="alert" role="alert">${escapeHtml(this.error)}</p>`:''}${this.notice?`<p class="alert" role="status">${escapeHtml(this.notice)}</p>`:''}

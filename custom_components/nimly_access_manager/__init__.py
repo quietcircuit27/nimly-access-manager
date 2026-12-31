@@ -20,7 +20,8 @@ from .const import DOMAIN, SIGNAL_UPDATE, LEGACY_EXTERNAL_LOCKS
 from .devices import async_watch_devices, lock_id, lock_name
 from .door_contact import DoorReminder
 from .safe_data import filter_state
-from .events import HISTORY_LIMIT, append_unlock, normalized_event
+from .events import HISTORY_LIMIT, append_unlock, is_thumbturn_unlock, normalized_event
+from .notifications import async_send_notification
 from .enrollment import observe_unlock
 from .profiles import with_identity
 from .people import DIRECTORY, setup_people, options_for_display, people, reserved_person_ids
@@ -53,7 +54,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         webcomponent_name="nimly-access-panel",
         sidebar_title="Nimly Access",
         sidebar_icon="mdi:shield-key",
-        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b14",
+        module_url="/api/nimly_access_manager/panel.js?v=1.0.0b15",
         require_admin=True,
     )
     return True
@@ -179,6 +180,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             state["unlock_history"] = history
             store.async_delay_save(lambda: history, 0)
             event.update(at=at, entry_id=entry.entry_id, lock_name=lock_name(entry))
+            target = entry.options.get("thumbturn_notify_target")
+            if target and is_thumbturn_unlock(entry.data.get("model_id"), event["method"]):
+                name = event["lock_name"]
+                hass.async_create_task(async_send_notification(
+                    hass, target, f"{name} upplåst", f"{name} låstes upp inifrån med vredet."
+                ))
         hass.bus.async_fire("nimly_access_event", event)
 
 
