@@ -32,10 +32,24 @@ node --test tests/test_unlock_panel.cjs
 python3 scripts/release.py build --base "$(git merge-base HEAD origin/main)"
 ```
 
-Push the branch and open a PR against `main`. `validate-nimly` tests each
-branch push and the PR merge result. It checks version consistency, builds a
-reproducible HACS ZIP without caches or bytecode, then starts the ZIP in an
-isolated Home Assistant Core container and verifies the served panel.
+For a normal branch or a fork, open a PR against `main` and merge it manually.
+`validate-nimly` tests each branch push and the PR merge result. It checks
+version consistency, builds a reproducible HACS ZIP without caches or bytecode,
+then starts the ZIP in an isolated Home Assistant Core container and verifies
+the served panel.
+
+## Automatic pull requests for maintainers
+
+To opt in, push a **new** branch such as `auto/panel-fix` to this repository.
+The maintainer's external automation opens a PR against `main` and reuses it
+on later pushes. It updates a conflict-free branch if `main` advances and
+waits for `validate-nimly` to pass on the current PR revision and base before
+merging. A green branch push alone is not enough.
+
+Fix failed checks on the same branch. Drafts and conflicts wait for you.
+Closing the PR stops automation for that branch; use a new name next time.
+Use a branch outside `auto/` if you want to review before merging.
+No write credential for this automation belongs in the public repository.
 
 ## After merge
 
