@@ -18,6 +18,13 @@ Custom Home Assistant integration for managing Nimly lock access through Zigbee2
 
 Once installed through HACS, future versions can be installed from the HACS update flow. Restart Home Assistant after updating when prompted.
 
+Releases include `nimly_access_manager.zip` with the integration files at the
+archive root. Versions containing `b` are GitHub pre-releases. If you want
+these builds, enable beta versions in HACS. Do not use two update mechanisms
+for the same installation. Back up Home Assistant before upgrading.
+
+See [Testing and publishing](SETUP_ONCE.md) for the maintainer workflow.
+
 ## Notes
 
 - Built for Home Assistant with Zigbee2MQTT.

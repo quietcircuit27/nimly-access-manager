@@ -1,19 +1,52 @@
-# One-time GitHub/HACS setup
+# Testing and publishing Nimly Access Manager
 
-Before publishing this repository, replace every occurrence of:
+## Maintainer setup
 
-`quietcircuit27`
+Use GitHub-hosted runners for this public repository. No deployment key, home
+network credentials or personal token is needed. The release job uses the
+built-in `GITHUB_TOKEN` with `contents: write` on `main` only.
 
-with your GitHub username in:
+After the first successful check, protect `main` in **Settings → Branches**:
+require a pull request, the `validate-nimly` status check from GitHub Actions,
+and an up-to-date branch. Apply the rule to administrators too. Do not require
+`release-nimly` on a PR: it only runs after merge.
 
-`custom_components/nimly_access_manager/manifest.json`
+## Preparing a change
 
-Then create a **public GitHub repository** (suggested name: `nimly-access-manager`) and upload the contents of this folder to the repository root.
+Start a branch from current `main`. For a change under
+`custom_components/nimly_access_manager`, choose a higher version and run:
 
-Recommended repository settings:
+```sh
+python3 scripts/release.py bump 1.0.0b16
+```
 
-- Description: `Home Assistant access manager for Nimly locks via Zigbee2MQTT`
-- Topics: `home-assistant`, `hacs`, `zigbee2mqtt`, `nimly`
-- Issues: enabled
+This updates the manifest, panel URL, displayed version and README together.
+Use `X.Y.ZbN` for a beta or `X.Y.Z` for a stable release. A final version
+sorts after its betas. Documentation and CI-only changes need no bump.
 
-After GitHub Actions passes, add the repository URL to HACS as a **Custom repository** of type **Integration**.
+From the repository root, run:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
+node --test tests/test_unlock_panel.cjs
+python3 scripts/release.py build --base "$(git merge-base HEAD origin/main)"
+```
+
+Push the branch and open a PR against `main`. `validate-nimly` tests each
+branch push and the PR merge result. It checks version consistency, builds a
+reproducible HACS ZIP without caches or bytecode, then starts the ZIP in an
+isolated Home Assistant Core container and verifies the served panel.
+
+## After merge
+
+The workflow tests the actual `main` commit again. `release-nimly` rebuilds
+from a clean checkout, compares SHA-256 with the tested ZIP and verifies the
+uploaded asset before publishing `vVERSION`. Beta versions are pre-releases.
+A documentation-only change does not replace an existing release or move its
+tag. The first run can publish the current version if it has no release yet.
+
+If publication was interrupted, choose **Actions → Nimly Access Manager →
+Run workflow → main**. A matching draft can be resumed. A moved branch, a
+conflicting tag, or a different asset under the same version stops publication.
+Investigate the conflict; do not overwrite a published version. To revert an
+integration change, submit the previous code with a new, higher version.
