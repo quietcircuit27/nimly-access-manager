@@ -1,4 +1,6 @@
 {
   "name": "Nimly Access Manager",
-  "country": "SE"
+  "country": "SE",
+  "zip_release": true,
+  "filename": "nimly_access_manager.zip"
 }

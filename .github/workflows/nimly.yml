@@ -1,0 +1,85 @@
+name: Nimly Access Manager
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHON_VERSION: '3.14'
+
+jobs:
+  validate-nimly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test integration and panel
+        run: |
+          python3 -m unittest discover -s tests -v
+          node --test tests/test_unlock_panel.cjs
+      - name: Check version and build HACS package
+        id: package
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ -n "$PR_BASE" ]]; then
+            base=$PR_BASE
+          elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            base=$(git merge-base HEAD origin/main)
+          elif [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            base=$BEFORE
+          else
+            base=$(git rev-parse HEAD^1)
+          fi
+          python3 scripts/release.py build --base "$base"
+          echo "sha256=$(sha256sum dist/nimly_access_manager.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Start the packaged integration in Home Assistant Core
+        run: |
+          docker run --rm -i --network none \
+            -v "$PWD/dist/nimly_access_manager.zip:/tmp/nimly.zip:ro" \
+            --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 \
+            -I - < scripts/check_core.py
+
+  release-nimly:
+    needs: validate-nimly
+    if: github.repository == 'quietcircuit27/nimly-access-manager' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: nimly-main-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Publish the tested ZIP without replacing existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA256: ${{ needs.validate-nimly.outputs.sha256 }}
+        run: python3 scripts/release.py publish
